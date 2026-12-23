@@ -541,9 +541,12 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
         const run = async () => {
             try {
                 const semesterId = activeSemester?.semester_id ?? undefined;
-                const [venueRes, groupRes, specialRes, dayLimitsRes] = await Promise.all([
+                const [venueRes, groupRes, lecturerRes, specialRes, dayLimitsRes] = await Promise.all([
                     api.checkVenueConflict(sessionId, parseInt(formData.venue_id), formData.day_of_week, start, end, editingId ?? undefined),
                     api.checkClassGroupTimeConflict(sessionId, selectedGroupIdsNum, formData.day_of_week, start, end, editingId ?? undefined, formData.course_id ? parseInt(formData.course_id) : undefined),
+                    formData.lecturer_id
+                        ? api.checkLecturerTimeConflict(sessionId, parseInt(formData.lecturer_id), formData.day_of_week, start, end, editingId ?? undefined)
+                        : Promise.resolve({ success: true, conflict: false }),
                     api.checkSpecialEventConflict(sessionId, formData.day_of_week, start, end, formData.level || null),
                     api.checkClassDayLimits(sessionId, selectedGroupIdsNum, formData.day_of_week, start, end, editingId ?? undefined, semesterId),
                 ]);
@@ -554,6 +557,10 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
                 }
                 if (groupRes?.conflict) {
                     setConflictValidation({ success: false, error: groupRes.message || 'One of the selected classes already has something at this time.' });
+                    return;
+                }
+                if (lecturerRes?.conflict) {
+                    setConflictValidation({ success: false, error: lecturerRes.message || 'This lecturer is already scheduled at that time.' });
                     return;
                 }
                 if (specialRes?.conflict) {
