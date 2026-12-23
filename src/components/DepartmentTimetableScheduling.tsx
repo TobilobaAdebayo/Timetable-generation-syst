@@ -546,7 +546,7 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
                     api.checkClassGroupTimeConflict(sessionId, selectedGroupIdsNum, formData.day_of_week, start, end, editingId ?? undefined, formData.course_id ? parseInt(formData.course_id) : undefined),
                     formData.lecturer_id
                         ? api.checkLecturerTimeConflict(sessionId, parseInt(formData.lecturer_id), formData.day_of_week, start, end, editingId ?? undefined)
-                        : Promise.resolve({ success: true, conflict: false }),
+                        : Promise.resolve({ success: true, conflict: false, message: undefined as string | undefined }),
                     api.checkSpecialEventConflict(sessionId, formData.day_of_week, start, end, formData.level || null),
                     api.checkClassDayLimits(sessionId, selectedGroupIdsNum, formData.day_of_week, start, end, editingId ?? undefined, semesterId),
                 ]);
