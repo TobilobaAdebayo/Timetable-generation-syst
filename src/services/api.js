@@ -1803,18 +1803,14 @@ class ApiService {
     };
     const s1 = toMinutes(start);
     const e1 = toMinutes(end);
+    const normDay = (d) => String(d || '').trim().toLowerCase();
+    const targetDay = normDay(day);
     const overlaps = (d2, start2, end2) => {
-      if (d2 !== day) return false;
+      if (normDay(d2) !== targetDay) return false;
       const s2 = toMinutes(String(start2).slice(0, 5));
       const e2 = toMinutes(String(end2).slice(0, 5));
       return s1 < e2 && e1 > s2;
     };
-
-    let newCourseCategory = null;
-    if (courseId != null) {
-      const { data: courseRow } = await supabase.from('courses').select('category').eq('course_id', courseId).maybeSingle();
-      newCourseCategory = courseRow?.category || null;
-    }
 
     const { data: ncCourses } = await supabase
       .from('courses')
@@ -1822,17 +1818,44 @@ class ApiService {
       .in('category', ['GEDS', 'SAT'])
       .eq('session_id', sessionId);
 
+    // Direct check against schedule_groups (exact same table/rows enforced by schedule_groups_no_overlap)
+    const dayIndexMap = { monday: 0, tuesday: 1, wednesday: 2, thursday: 3, friday: 4, saturday: 5, sunday: 6 };
+    const dayIdx = dayIndexMap[targetDay] ?? 0;
+    const reqStartWeekMin = dayIdx * 1440 + s1;
+    const reqEndWeekMin = dayIdx * 1440 + e1;
+    const { data: sgRows } = await supabase
+      .from('schedule_groups')
+      .select('schedule_id, group_id, week_minutes, is_scheduled')
+      .in('group_id', groupIds)
+      .eq('session_id', sessionId)
+      .eq('is_scheduled', true);
+
+    if (Array.isArray(sgRows) && sgRows.length > 0) {
+      for (const sg of sgRows) {
+        if (excludeScheduleId != null && Number(sg.schedule_id) === Number(excludeScheduleId)) continue;
+        if (!sg.week_minutes) continue;
+        const m = String(sg.week_minutes).match(/\[(\d+),(\d+)\)/);
+        if (!m) continue;
+        const sgStart = Number(m[1]);
+        const sgEnd = Number(m[2]);
+        if (reqStartWeekMin < sgEnd && reqEndWeekMin > sgStart) {
+          const { data: grpRow } = await supabase.from('class_groups').select('name, level, department').eq('group_id', sg.group_id).maybeSingle();
+          const grpLabel = grpRow ? [grpRow.name, [grpRow.level, grpRow.department].filter(Boolean).join(', ')].filter(Boolean).join(' — ') : '';
+          return {
+            success: true,
+            conflict: true,
+            message: `Class${grpLabel ? ` (${grpLabel})` : ''} already has a class at an overlapping time on ${day} (${start}–${end}). Choose another time.`,
+          };
+        }
+      }
+    }
+
     for (const groupId of groupIds) {
       const res = await this.getSchedulesWithDetails({ session_id: sessionId, group_id: groupId });
       if (res.success && Array.isArray(res.data)) {
         for (const row of res.data) {
           if (excludeScheduleId != null && (row.schedule_id === excludeScheduleId || row.id === excludeScheduleId)) continue;
           if (overlaps(row.day_of_week || row.day, row.start_time, row.end_time)) {
-            const existingElective = (row.course_category || '').toString() === 'Elective';
-            const newElective = (newCourseCategory || '').toString() === 'Elective';
-            if (existingElective && newElective) {
-              continue;
-            }
             const matchedGrp = Array.isArray(row.groups) ? row.groups.find((g) => Number(g.group_id) === Number(groupId)) : null;
             const grpName = matchedGrp?.name || row.primary_group_name || row.group_name || '';
             const levelDept = [matchedGrp?.level ?? row.group_level, matchedGrp?.department ?? row.group_department].filter(Boolean).join(', ');
