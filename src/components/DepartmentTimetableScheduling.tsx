@@ -1,4 +1,4 @@
-import { AlertCircle, BookOpen, Calendar, CheckCircle2, Clock, Edit2, Filter, Plus, Send, Trash2 } from 'lucide-react';
+import { AlertCircle, BookOpen, Calendar, CheckCircle2, Clock, Edit2, Plus, Send, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import api from '../services/api';
@@ -94,12 +94,6 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
     });
     const [lecturerPreferenceText, setLecturerPreferenceText] = useState<string | null>(null);
     const [conflictValidation, setConflictValidation] = useState<{ success: boolean; error?: string; end_time?: string } | null>(null);
-    const [filterLevel, setFilterLevel] = useState<string>('');
-    const [filterDay, setFilterDay] = useState<string>('');
-    const [filterLecturer, setFilterLecturer] = useState<string>('');
-    const [filterCourse, setFilterCourse] = useState<string>('');
-    const [filterVenue, setFilterVenue] = useState<string>('');
-    const [filterClass, setFilterClass] = useState<string>('');
     const [showApproveModal, setShowApproveModal] = useState(false);
     const [approving, setApproving] = useState(false);
     const [allowedCourseIdsForClass, setAllowedCourseIdsForClass] = useState<number[] | null>(null);
@@ -387,16 +381,6 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
         const [eh, em] = (end || '0:0').slice(0, 5).split(':').map(Number);
         return (eh - sh) + (em - sm) / 60;
     };
-
-    const scheduledCountByCourseGroup = useMemo(() => {
-        const map = new Map<string, number>();
-        for (const s of schedulesForCounting) {
-            if (editingId != null && (s.schedule_id === editingId || (s as any).id === editingId)) continue;
-            const key = `${Number(s.course_id)}-${Number(s.class_group_id)}`;
-            map.set(key, (map.get(key) || 0) + 1);
-        }
-        return map;
-    }, [schedulesForCounting, editingId]);
 
     const scheduledHoursByCourseGroup = useMemo(() => {
         const map = new Map<string, number>();
