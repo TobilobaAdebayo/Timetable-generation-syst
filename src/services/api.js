@@ -18,6 +18,10 @@ class ApiService {
     const code = error.code || error.errno;
     const msg = (error.message || '').toLowerCase();
     const isUnique = code === '23505' || code === 23505 || msg.includes('unique') || msg.includes('duplicate key');
+    const isExclusion = code === '23P01' || msg.includes('schedule_groups_no_overlap') || msg.includes('conflicting key value violates exclusion constraint');
+    if (isExclusion) {
+      return 'One or more of the selected class groups already has a class at an overlapping time. The entire booking was refused.';
+    }
     if (!isUnique) return null;
     if (msg.includes('departments') && (msg.includes('name') || msg.includes('duplicate'))) return 'A department with this name already exists.';
     if (msg.includes('venues') || msg.includes('venue_id') || msg.includes('venues_name')) return 'A venue with this name already exists.';
@@ -1445,58 +1449,146 @@ class ApiService {
     return this.handleResponse(data, error);
   }
 
-  /** Get schedules with joined time_slots, courses, lecturers, venues, class_groups for display.
+  /** Normalize single groupId or array of groupIds into a deduplicated array of numeric IDs. */
+  _normalizeGroupIds(groupIdOrIds, fallbackGroupId = null) {
+    const raw = Array.isArray(groupIdOrIds)
+      ? groupIdOrIds
+      : groupIdOrIds != null && groupIdOrIds !== ''
+        ? [groupIdOrIds]
+        : fallbackGroupId != null && fallbackGroupId !== ''
+          ? [fallbackGroupId]
+          : [];
+    const seen = new Set();
+    const out = [];
+    for (const v of raw) {
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0 && !seen.has(n)) {
+        seen.add(n);
+        out.push(n);
+      }
+    }
+    return out;
+  }
+
+  /** Get schedules with joined time_slots, courses, lecturers, venues, class_groups, and schedule_groups (for joint classes) for display.
+   * When group_id is provided, returns all schedules where that group is either the primary group OR in schedule_groups.
    * When for_department_view=true and department is set: only return schedules with created_by_role = 'department-officer'
    * (so department officers do not see schedules created by the school officer; conflict checks still use all schedules).
    */
   async getSchedulesWithDetails(params = {}) {
-    const scheduleColumns = ['schedule_id', 'course_id', 'lecturer_id', 'venue_id', 'slot_id', 'session_id', 'group_id', 'status', 'semester_id'];
+    const scheduleColumns = ['schedule_id', 'course_id', 'lecturer_id', 'venue_id', 'slot_id', 'session_id', 'status', 'semester_id'];
     const department = params.department;
     const forDepartmentView = params.for_department_view === true;
+    const filterGroupId = params.group_id != null && params.group_id !== '' ? Number(params.group_id) : null;
     const rest = { ...params };
     delete rest.expand;
     delete rest.department;
     delete rest.for_department_view;
+    delete rest.group_id;
 
-    const classGroupsSelect = department
-      ? 'class_groups!inner(name, level, department)'
-      : 'class_groups(name, level, department)';
-    let q = supabase
-      .from('schedules')
-      .select(`
-        schedule_id,
-        course_id,
-        lecturer_id,
-        venue_id,
-        slot_id,
-        session_id,
-        group_id,
-        status,
-        semester_id,
-        created_by_role,
-        time_slots(day_of_week, start_time, end_time),
-        courses(course_code, title, category),
-        lecturers(name),
-        venues(name),
-        ${classGroupsSelect}
-      `)
-      .eq('status', 'scheduled');
-    if (department) q = q.eq('class_groups.department', department);
-    if (forDepartmentView && department) q = q.eq('created_by_role', 'department-officer');
-    for (const [k, v] of Object.entries(rest || {})) {
-      if (k === 'limit' || k === 'page') continue;
-      if (v != null && v !== '' && scheduleColumns.includes(k)) q = q.eq(k, v);
+    // If filtering by group_id, also find schedule_ids from schedule_groups so joint classes appear on every group's timetable.
+    let jointScheduleIds = null;
+    if (filterGroupId != null) {
+      const { data: sgRows, error: sgErr } = await supabase
+        .from('schedule_groups')
+        .select('schedule_id')
+        .eq('group_id', filterGroupId);
+      if (!sgErr && Array.isArray(sgRows)) {
+        jointScheduleIds = [...new Set(sgRows.map((r) => r.schedule_id).filter((id) => id != null))];
+      }
     }
-    if (params?.limit) q = q.limit(params.limit);
-    const { data, error } = await q;
+
+    const buildQuery = (includeScheduleGroups) => {
+      const sgSelect = includeScheduleGroups
+        ? ', schedule_groups(group_id, class_groups(group_id, name, level, department, student_count))'
+        : '';
+      let q = supabase
+        .from('schedules')
+        .select(`
+          schedule_id,
+          course_id,
+          lecturer_id,
+          venue_id,
+          slot_id,
+          session_id,
+          group_id,
+          status,
+          semester_id,
+          created_by_role,
+          time_slots(day_of_week, start_time, end_time),
+          courses(course_code, title, category),
+          lecturers(name),
+          venues(name),
+          class_groups(group_id, name, level, department, student_count)${sgSelect}
+        `)
+        .eq('status', 'scheduled');
+      if (forDepartmentView && department) q = q.eq('created_by_role', 'department-officer');
+      if (filterGroupId != null) {
+        if (Array.isArray(jointScheduleIds) && jointScheduleIds.length > 0) {
+          q = q.or(`group_id.eq.${filterGroupId},schedule_id.in.(${jointScheduleIds.join(',')})`);
+        } else {
+          q = q.eq('group_id', filterGroupId);
+        }
+      }
+      for (const [k, v] of Object.entries(rest || {})) {
+        if (k === 'limit' || k === 'page') continue;
+        if (v != null && v !== '' && scheduleColumns.includes(k)) q = q.eq(k, v);
+      }
+      if (params?.limit) q = q.limit(params.limit);
+      return q;
+    };
+
+    let { data, error } = await buildQuery(true);
+    // Graceful fallback if schedule_groups migration has not been applied yet
+    if (error && String(error.message || '').toLowerCase().includes('schedule_groups')) {
+      const fallback = await buildQuery(false);
+      data = fallback.data;
+      error = fallback.error;
+    }
     if (error) return this.handleResponse(null, error);
+
     const mapped = (data || []).map((row) => {
       const slot = row.time_slots || {};
       const course = row.courses || {};
       const lecturer = row.lecturers || {};
       const venue = row.venues || {};
-      const group = row.class_groups || {};
+      const primaryGroup = row.class_groups || {};
       const formatTime = (t) => (t ? String(t).slice(0, 5) : '');
+
+      // Collect all groups in this booking (primary + any additional groups in schedule_groups)
+      const groupsMap = new Map();
+      if (row.group_id != null) {
+        groupsMap.set(Number(row.group_id), {
+          group_id: Number(row.group_id),
+          name: primaryGroup.name || '—',
+          level: primaryGroup.level,
+          department: primaryGroup.department,
+          student_count: primaryGroup.student_count ?? 0,
+        });
+      }
+      if (Array.isArray(row.schedule_groups)) {
+        for (const sg of row.schedule_groups) {
+          const gid = Number(sg.group_id);
+          if (!Number.isFinite(gid)) continue;
+          const cg = sg.class_groups || {};
+          if (!groupsMap.has(gid)) {
+            groupsMap.set(gid, {
+              group_id: gid,
+              name: cg.name || '—',
+              level: cg.level,
+              department: cg.department,
+              student_count: cg.student_count ?? 0,
+            });
+          }
+        }
+      }
+      const allGroups = Array.from(groupsMap.values());
+      const groupIds = allGroups.map((g) => g.group_id);
+      const isJoint = groupIds.length > 1;
+      const combinedGroupName = isJoint
+        ? allGroups.map((g) => g.name).filter(Boolean).join(' + ')
+        : (primaryGroup.name || '—');
+
       return {
         id: row.schedule_id,
         schedule_id: row.schedule_id,
@@ -1504,6 +1596,9 @@ class ApiService {
         lecturer_id: row.lecturer_id,
         venue_id: row.venue_id,
         class_group_id: row.group_id,
+        group_ids: groupIds,
+        groups: allGroups,
+        is_joint: isJoint,
         day: slot.day_of_week || '',
         day_of_week: slot.day_of_week || '',
         start_time: formatTime(slot.start_time),
@@ -1513,17 +1608,26 @@ class ApiService {
         course_title: course.title,
         course_name: course.title || course.course_code || '—',
         course_category: course.category || null,
-        class_name: group.name || '—',
-        group_name: group.name || '—',
-        group_level: group.level,
-        group_department: group.department,
+        class_name: combinedGroupName,
+        group_name: combinedGroupName,
+        primary_group_name: primaryGroup.name || '—',
+        group_level: primaryGroup.level,
+        group_department: primaryGroup.department,
         venue_name: venue.name || '—',
         session_id: row.session_id,
         status: row.status,
         semester_id: row.semester_id ?? null,
       };
     });
-    return this.handleResponse(mapped, null);
+
+    const filtered = department
+      ? mapped.filter((m) =>
+          m.group_department === department ||
+          (Array.isArray(m.groups) && m.groups.some((g) => g.department === department))
+        )
+      : mapped;
+
+    return this.handleResponse(filtered, null);
   }
 
   async getScheduleById(id) {
@@ -1590,93 +1694,107 @@ class ApiService {
 
   /**
    * Class day limits: max 6 hours total per class per day; max 3 hours in any single continuous stretch.
+   * Accepts a single groupId or an array of groupIds (joint class) and checks each group.
    * Returns { success, conflict, message }.
    */
-  async checkClassDayLimits(sessionId, groupId, day, startTime, endTime, excludeScheduleId = null, semesterId = null) {
+  async checkClassDayLimits(sessionId, groupIdOrIds, day, startTime, endTime, excludeScheduleId = null, semesterId = null) {
+    const groupIds = this._normalizeGroupIds(groupIdOrIds);
+    if (groupIds.length === 0) return { success: true, conflict: false };
     const MAX_HOURS_PER_DAY = 6;
     const MAX_HOURS_STRETCH = 3;
     const toMinutes = (t) => {
       const [h, m] = String(t).slice(0, 5).split(':').map(Number);
       return (h || 0) * 60 + (m || 0);
     };
-    const res = await this.getSchedulesWithDetails({ session_id: sessionId, group_id: groupId });
-    let rows = (res.success && Array.isArray(res.data)) ? res.data : [];
-    if (semesterId != null) {
-      const concurrentIds = await this._getConcurrentSemesterIds(sessionId, semesterId);
-      if (Array.isArray(concurrentIds) && concurrentIds.length > 0) {
-        rows = rows.filter((row) => row.semester_id == null || concurrentIds.includes(row.semester_id));
-      } else {
-        rows = rows.filter((row) => row.semester_id == null || row.semester_id === semesterId);
-      }
-    }
-    let intervals = [];
-    for (const row of rows) {
-      if ((row.day_of_week || row.day) !== day) continue;
-      if (excludeScheduleId != null && (row.schedule_id === excludeScheduleId || row.id === excludeScheduleId)) continue;
-      const s = toMinutes(row.start_time);
-      const e = toMinutes(row.end_time);
-      if (e > s) intervals.push([s, e]);
-    }
     const { data: ncCourses } = await supabase.from('courses').select('course_id, assignment').in('category', ['GEDS', 'SAT']).eq('session_id', sessionId);
-    const forGroup = (ncCourses || []).filter((c) => {
-      const a = typeof c.assignment === 'string' ? (() => { try { return JSON.parse(c.assignment); } catch (_) { return {}; } })() : (c.assignment || {});
-      return Number(a.class_group_id) === Number(groupId);
-    });
-    for (const c of forGroup) {
-      const a = typeof c.assignment === 'string' ? (() => { try { return JSON.parse(c.assignment); } catch (_) { return {}; } })() : (c.assignment || {});
-      if ((a.day_of_week || '') !== day || !a.start_time || !a.end_time) continue;
-      const s = toMinutes(a.start_time);
-      const e = toMinutes(a.end_time);
-      if (e > s) intervals.push([s, e]);
+    let concurrentIds = null;
+    if (semesterId != null) {
+      concurrentIds = await this._getConcurrentSemesterIds(sessionId, semesterId);
     }
-    const newStart = toMinutes(String(startTime).slice(0, 5));
-    const newEnd = toMinutes(String(endTime).slice(0, 5));
-    if (newEnd > newStart) intervals.push([newStart, newEnd]);
-    if (intervals.length === 0) return { success: true, conflict: false };
-    intervals.sort((a, b) => a[0] - b[0]);
-    const merged = [];
-    for (const [s, e] of intervals) {
-      if (merged.length === 0) {
-        merged.push([s, e]);
-        continue;
+
+    for (const groupId of groupIds) {
+      const res = await this.getSchedulesWithDetails({ session_id: sessionId, group_id: groupId });
+      let rows = (res.success && Array.isArray(res.data)) ? res.data : [];
+      if (semesterId != null) {
+        if (Array.isArray(concurrentIds) && concurrentIds.length > 0) {
+          rows = rows.filter((row) => row.semester_id == null || concurrentIds.includes(row.semester_id));
+        } else {
+          rows = rows.filter((row) => row.semester_id == null || row.semester_id === semesterId);
+        }
       }
-      const last = merged[merged.length - 1];
-      if (s <= last[1]) {
-        last[1] = Math.max(last[1], e);
-      } else {
-        merged.push([s, e]);
+      let intervals = [];
+      for (const row of rows) {
+        if ((row.day_of_week || row.day) !== day) continue;
+        if (excludeScheduleId != null && (row.schedule_id === excludeScheduleId || row.id === excludeScheduleId)) continue;
+        const s = toMinutes(row.start_time);
+        const e = toMinutes(row.end_time);
+        if (e > s) intervals.push([s, e]);
       }
-    }
-    let totalMins = 0;
-    for (const [s, e] of merged) {
-      totalMins += e - s;
-      const stretchHours = (e - s) / 60;
-      if (stretchHours > MAX_HOURS_STRETCH) {
+      const forGroup = (ncCourses || []).filter((c) => {
+        const a = typeof c.assignment === 'string' ? (() => { try { return JSON.parse(c.assignment); } catch (_) { return {}; } })() : (c.assignment || {});
+        return Number(a.class_group_id) === Number(groupId);
+      });
+      for (const c of forGroup) {
+        const a = typeof c.assignment === 'string' ? (() => { try { return JSON.parse(c.assignment); } catch (_) { return {}; } })() : (c.assignment || {});
+        if ((a.day_of_week || '') !== day || !a.start_time || !a.end_time) continue;
+        const s = toMinutes(a.start_time);
+        const e = toMinutes(a.end_time);
+        if (e > s) intervals.push([s, e]);
+      }
+      const newStart = toMinutes(String(startTime).slice(0, 5));
+      const newEnd = toMinutes(String(endTime).slice(0, 5));
+      if (newEnd > newStart) intervals.push([newStart, newEnd]);
+      if (intervals.length === 0) continue;
+      intervals.sort((a, b) => a[0] - b[0]);
+      const merged = [];
+      for (const [s, e] of intervals) {
+        if (merged.length === 0) {
+          merged.push([s, e]);
+          continue;
+        }
+        const last = merged[merged.length - 1];
+        if (s <= last[1]) {
+          last[1] = Math.max(last[1], e);
+        } else {
+          merged.push([s, e]);
+        }
+      }
+      let totalMins = 0;
+      for (const [s, e] of merged) {
+        totalMins += e - s;
+        const stretchHours = (e - s) / 60;
+        if (stretchHours > MAX_HOURS_STRETCH) {
+          const { data: grp } = await supabase.from('class_groups').select('name').eq('group_id', groupId).maybeSingle();
+          const grpLabel = grp?.name ? ` (${grp.name})` : '';
+          return {
+            success: true,
+            conflict: true,
+            message: `This class${grpLabel} would have a continuous block of ${stretchHours.toFixed(1)} hours on ${day} (maximum ${MAX_HOURS_STRETCH} hours at a stretch allowed). Split the schedule or choose a different time.`,
+          };
+        }
+      }
+      if (totalMins > MAX_HOURS_PER_DAY * 60) {
+        const { data: grp } = await supabase.from('class_groups').select('name').eq('group_id', groupId).maybeSingle();
+        const grpLabel = grp?.name ? ` (${grp.name})` : '';
         return {
           success: true,
           conflict: true,
-          message: `This class would have a continuous block of ${stretchHours.toFixed(1)} hours on ${day} (maximum ${MAX_HOURS_STRETCH} hours at a stretch allowed). Split the schedule or choose a different time.`,
+          message: `This class${grpLabel} would have ${(totalMins / 60).toFixed(1)} hours on ${day} (maximum ${MAX_HOURS_PER_DAY} hours per day per class). Choose another day or remove another slot.`,
         };
       }
-    }
-    if (totalMins > MAX_HOURS_PER_DAY * 60) {
-      return {
-        success: true,
-        conflict: true,
-        message: `This class would have ${(totalMins / 60).toFixed(1)} hours on ${day} (maximum ${MAX_HOURS_PER_DAY} hours per day per class). Choose another day or remove another slot.`,
-      };
     }
     return { success: true, conflict: false };
   }
 
   /**
-   * Check if this class group already has something at this day/time (computing schedule or non-computing course).
+   * Check if any of the given class group(s) already has something at this day/time (computing schedule or non-computing course).
+   * Accepts a single groupId or an array of groupIds (joint class). If ANY group overlaps, the whole booking is refused.
    * Elective courses can be scheduled at the same time as other electives (students choose one).
-   * Use this so computing timetables don't clash with GEDS/SAT slots added in Non-Computing Course Management.
    * Returns { success, conflict, message }.
-   * @param {number} [courseId] - If provided and the course is Elective, overlap with another Elective is allowed.
    */
-  async checkClassGroupTimeConflict(sessionId, groupId, day, startTime, endTime, excludeScheduleId = null, courseId = null) {
+  async checkClassGroupTimeConflict(sessionId, groupIdOrIds, day, startTime, endTime, excludeScheduleId = null, courseId = null) {
+    const groupIds = this._normalizeGroupIds(groupIdOrIds);
+    if (groupIds.length === 0) return { success: true, conflict: false };
     const start = String(startTime).slice(0, 5);
     const end = String(endTime).slice(0, 5);
     const toMinutes = (t) => {
@@ -1698,45 +1816,51 @@ class ApiService {
       newCourseCategory = courseRow?.category || null;
     }
 
-    const res = await this.getSchedulesWithDetails({ session_id: sessionId, group_id: groupId });
-    if (res.success && Array.isArray(res.data)) {
-      for (const row of res.data) {
-        if (excludeScheduleId != null && (row.schedule_id === excludeScheduleId || row.id === excludeScheduleId)) continue;
-        if (overlaps(row.day_of_week || row.day, row.start_time, row.end_time)) {
-          const existingElective = (row.course_category || '').toString() === 'Elective';
-          const newElective = (newCourseCategory || '').toString() === 'Elective';
-          if (existingElective && newElective) {
-            continue;
-          }
-          const levelDept = [row.group_level, row.group_department].filter(Boolean).length ? ` (${row.group_level ?? '?'}, ${row.group_department ?? '?'})` : '';
-          return {
-            success: true,
-            conflict: true,
-            message: `This class${levelDept} is already scheduled at ${row.day_of_week || row.day} ${row.start_time}–${row.end_time} (${row.course_code || 'course'}). Choose another time.`,
-          };
-        }
-      }
-    }
-
     const { data: ncCourses } = await supabase
       .from('courses')
       .select('course_id, course_code, title, assignment')
       .in('category', ['GEDS', 'SAT'])
       .eq('session_id', sessionId);
-    const forGroup = (ncCourses || []).filter((c) => {
-      const a = typeof c.assignment === 'string' ? (() => { try { return JSON.parse(c.assignment); } catch (_) { return {}; } })() : (c.assignment || {});
-      return Number(a.class_group_id) === Number(groupId);
-    });
-    for (const c of forGroup) {
-      const a = typeof c.assignment === 'string' ? (() => { try { return JSON.parse(c.assignment); } catch (_) { return {}; } })() : (c.assignment || {});
-      if (!a.day_of_week || !a.start_time || !a.end_time) continue;
-      if (overlaps(a.day_of_week, a.start_time, a.end_time)) {
-        const levelDept = [a.level, a.department].filter(Boolean).length ? ` ${a.level ?? '?'}, ${a.department ?? '?'}` : '';
-        return {
-          success: true,
-          conflict: true,
-          message: `This class${levelDept} has a non-computing course (${c.course_code || c.title || 'GEDS/SAT'}) at ${a.day_of_week} ${String(a.start_time).slice(0, 5)}–${String(a.end_time).slice(0, 5)}. Choose another time so it doesn't clash.`,
-        };
+
+    for (const groupId of groupIds) {
+      const res = await this.getSchedulesWithDetails({ session_id: sessionId, group_id: groupId });
+      if (res.success && Array.isArray(res.data)) {
+        for (const row of res.data) {
+          if (excludeScheduleId != null && (row.schedule_id === excludeScheduleId || row.id === excludeScheduleId)) continue;
+          if (overlaps(row.day_of_week || row.day, row.start_time, row.end_time)) {
+            const existingElective = (row.course_category || '').toString() === 'Elective';
+            const newElective = (newCourseCategory || '').toString() === 'Elective';
+            if (existingElective && newElective) {
+              continue;
+            }
+            const matchedGrp = Array.isArray(row.groups) ? row.groups.find((g) => Number(g.group_id) === Number(groupId)) : null;
+            const grpName = matchedGrp?.name || row.primary_group_name || row.group_name || '';
+            const levelDept = [matchedGrp?.level ?? row.group_level, matchedGrp?.department ?? row.group_department].filter(Boolean).join(', ');
+            const label = [grpName, levelDept].filter(Boolean).join(' — ');
+            return {
+              success: true,
+              conflict: true,
+              message: `Class${label ? ` (${label})` : ''} is already scheduled at ${row.day_of_week || row.day} ${row.start_time}–${row.end_time} (${row.course_code || 'course'}). Choose another time.`,
+            };
+          }
+        }
+      }
+
+      const forGroup = (ncCourses || []).filter((c) => {
+        const a = typeof c.assignment === 'string' ? (() => { try { return JSON.parse(c.assignment); } catch (_) { return {}; } })() : (c.assignment || {});
+        return Number(a.class_group_id) === Number(groupId);
+      });
+      for (const c of forGroup) {
+        const a = typeof c.assignment === 'string' ? (() => { try { return JSON.parse(c.assignment); } catch (_) { return {}; } })() : (c.assignment || {});
+        if (!a.day_of_week || !a.start_time || !a.end_time) continue;
+        if (overlaps(a.day_of_week, a.start_time, a.end_time)) {
+          const levelDept = [a.level, a.department].filter(Boolean).length ? ` (${a.level ?? '?'}, ${a.department ?? '?'})` : '';
+          return {
+            success: true,
+            conflict: true,
+            message: `This class${levelDept} has a non-computing course (${c.course_code || c.title || 'GEDS/SAT'}) at ${a.day_of_week} ${String(a.start_time).slice(0, 5)}–${String(a.end_time).slice(0, 5)}. Choose another time so it doesn't clash.`,
+          };
+        }
       }
     }
     return { success: true, conflict: false };
@@ -1777,14 +1901,18 @@ class ApiService {
   }
 
   /**
-   * Check if (course, class group) is at limit for the week.
+   * Check if (course, class group(s)) is at limit for the week.
+   * Accepts a single classGroupId or an array of groupIds (joint class) and runs the check for EACH group.
    * - First/Second semester: total hours per (course, group) must not exceed course credit_units (2 or 3); course disappears after that.
    * - Summer semester: max 2 hours total per (course, group).
    * - Post-SIWES semester: max 6 hours total per (course, group).
    * When semesterId is provided, only schedules in that semester are counted.
-   * Returns { success: true, overLimit: true, message } when at limit; otherwise { success: true, overLimit: false }.
+   * Returns { success: true, overLimit: true, message } when any group is at limit; otherwise { success: true, overLimit: false }.
    */
-  async checkCourseHoursForGroup(sessionId, courseId, classGroupId, durationHours, excludeScheduleId = null, semesterId = null) {
+  async checkCourseHoursForGroup(sessionId, courseId, classGroupIdOrIds, durationHours, excludeScheduleId = null, semesterId = null) {
+    const groupIds = this._normalizeGroupIds(classGroupIdOrIds);
+    if (groupIds.length === 0) return { success: true, overLimit: false };
+
     let isPostSiwes = false;
     let isSummer = false;
     if (semesterId != null) {
@@ -1794,15 +1922,6 @@ class ApiService {
       isSummer = name === 'summer' || name.includes('summer');
     }
 
-    const res = await this.getSchedulesWithDetails({ session_id: sessionId, course_id: courseId, group_id: classGroupId });
-    if (!res.success || !Array.isArray(res.data)) return { success: true, overLimit: false };
-
-    // When checking by semester, only count schedules in that semester
-    let rows = res.data;
-    if (semesterId != null) {
-      rows = rows.filter((row) => (row.semester_id ?? null) === semesterId);
-    }
-
     const toMinutes = (t) => {
       if (!t) return 0;
       const [h, m] = String(t).slice(0, 5).split(':').map(Number);
@@ -1810,8 +1929,24 @@ class ApiService {
     };
 
     const { POST_SIWES_HOURS, SUMMER_HOURS } = ApiService.SEMESTER_HOURS;
+    let requiredHours = ApiService.SEMESTER_HOURS.FIRST_SECOND_DEFAULT_HOURS;
+    if (!isPostSiwes && !isSummer) {
+      const { data: courseRow } = await supabase.from('courses').select('credit_units').eq('course_id', courseId).maybeSingle();
+      requiredHours = courseRow?.credit_units != null ? Number(courseRow.credit_units) : ApiService.SEMESTER_HOURS.FIRST_SECOND_DEFAULT_HOURS;
+    }
 
-    if (isPostSiwes) {
+    const { data: grpRows } = await supabase.from('class_groups').select('group_id, name').in('group_id', groupIds);
+    const grpNameMap = new Map((grpRows || []).map((g) => [Number(g.group_id), g.name]));
+
+    for (const classGroupId of groupIds) {
+      const res = await this.getSchedulesWithDetails({ session_id: sessionId, course_id: courseId, group_id: classGroupId });
+      if (!res.success || !Array.isArray(res.data)) continue;
+
+      let rows = res.data;
+      if (semesterId != null) {
+        rows = rows.filter((row) => (row.semester_id ?? null) === semesterId);
+      }
+
       let totalMinutes = 0;
       for (const row of rows) {
         if (excludeScheduleId != null && (row.schedule_id === excludeScheduleId || row.id === excludeScheduleId)) continue;
@@ -1820,108 +1955,138 @@ class ApiService {
         if (end > start) totalMinutes += end - start;
       }
       const durationMins = (typeof durationHours === 'number' ? durationHours * 60 : 0) || 0;
-      const maxMinutes = POST_SIWES_HOURS * 60;
+      const grpLabel = grpNameMap.get(Number(classGroupId)) ? ` (${grpNameMap.get(Number(classGroupId))})` : '';
+
+      if (isPostSiwes) {
+        const maxMinutes = POST_SIWES_HOURS * 60;
+        if (totalMinutes >= maxMinutes) {
+          return {
+            success: true,
+            overLimit: true,
+            message: `This course has already reached the ${POST_SIWES_HOURS}-hour total for class${grpLabel} in Post-SIWES semester. It cannot be scheduled again for this group.`,
+          };
+        }
+        if (totalMinutes + durationMins > maxMinutes) {
+          return {
+            success: true,
+            overLimit: true,
+            message: `This course would exceed ${POST_SIWES_HOURS} hours total for class${grpLabel} (Post-SIWES). Currently ${Math.round(totalMinutes / 60)} hour(s) scheduled; ${POST_SIWES_HOURS} hours maximum.`,
+          };
+        }
+        continue;
+      }
+
+      if (isSummer) {
+        const maxMinutes = SUMMER_HOURS * 60;
+        if (totalMinutes >= maxMinutes) {
+          return {
+            success: true,
+            overLimit: true,
+            message: `This course has already reached the ${SUMMER_HOURS}-hour total for class${grpLabel} in Summer semester. It cannot be scheduled again for this group.`,
+          };
+        }
+        if (totalMinutes + durationMins > maxMinutes) {
+          return {
+            success: true,
+            overLimit: true,
+            message: `This course would exceed ${SUMMER_HOURS} hours total for class${grpLabel} (Summer). Currently ${Math.round(totalMinutes / 60)} hour(s) scheduled; ${SUMMER_HOURS} hours maximum.`,
+          };
+        }
+        continue;
+      }
+
+      const maxMinutes = requiredHours * 60;
       if (totalMinutes >= maxMinutes) {
         return {
           success: true,
           overLimit: true,
-          message: `This course has already reached the ${POST_SIWES_HOURS}-hour total for this class in Post-SIWES semester. It cannot be scheduled again for this group.`,
+          message: `This course has already reached the required ${requiredHours} hour(s) for class${grpLabel} (First/Second). It cannot be scheduled again for this group.`,
         };
       }
       if (totalMinutes + durationMins > maxMinutes) {
         return {
           success: true,
           overLimit: true,
-          message: `This course would exceed ${POST_SIWES_HOURS} hours total for this class (Post-SIWES). Currently ${Math.round(totalMinutes / 60)} hour(s) scheduled; ${POST_SIWES_HOURS} hours maximum.`,
+          message: `This course would exceed ${requiredHours} hour(s) total for class${grpLabel} (First/Second). Currently ${Math.round(totalMinutes / 60)} hour(s) scheduled; ${requiredHours} hour(s) maximum.`,
         };
       }
-      return { success: true, overLimit: false };
-    }
-
-    if (isSummer) {
-      let totalMinutes = 0;
-      for (const row of rows) {
-        if (excludeScheduleId != null && (row.schedule_id === excludeScheduleId || row.id === excludeScheduleId)) continue;
-        const start = toMinutes(row.start_time);
-        const end = toMinutes(row.end_time);
-        if (end > start) totalMinutes += end - start;
-      }
-      const durationMins = (typeof durationHours === 'number' ? durationHours * 60 : 0) || 0;
-      const maxMinutes = SUMMER_HOURS * 60;
-      if (totalMinutes >= maxMinutes) {
-        return {
-          success: true,
-          overLimit: true,
-          message: `This course has already reached the ${SUMMER_HOURS}-hour total for this class in Summer semester. It cannot be scheduled again for this group.`,
-        };
-      }
-      if (totalMinutes + durationMins > maxMinutes) {
-        return {
-          success: true,
-          overLimit: true,
-          message: `This course would exceed ${SUMMER_HOURS} hours total for this class (Summer). Currently ${Math.round(totalMinutes / 60)} hour(s) scheduled; ${SUMMER_HOURS} hours maximum.`,
-        };
-      }
-      return { success: true, overLimit: false };
-    }
-
-    // First/Second: required hours = course credit_units (e.g. 2 or 3); default 2
-    const { data: courseRow } = await supabase.from('courses').select('credit_units').eq('course_id', courseId).maybeSingle();
-    const requiredHours = courseRow?.credit_units != null ? Number(courseRow.credit_units) : ApiService.SEMESTER_HOURS.FIRST_SECOND_DEFAULT_HOURS;
-    const requiredMinutes = requiredHours * 60;
-    let totalMinutes = 0;
-    for (const row of rows) {
-      if (excludeScheduleId != null && (row.schedule_id === excludeScheduleId || row.id === excludeScheduleId)) continue;
-      const start = toMinutes(row.start_time);
-      const end = toMinutes(row.end_time);
-      if (end > start) totalMinutes += end - start;
-    }
-    const durationMins = (typeof durationHours === 'number' ? durationHours * 60 : 0) || 0;
-    const maxMinutes = requiredMinutes;
-    if (totalMinutes >= maxMinutes) {
-      return {
-        success: true,
-        overLimit: true,
-        message: `This course has already reached the required ${requiredHours} hour(s) for this class (First/Second). It cannot be scheduled again for this group.`,
-      };
-    }
-    if (totalMinutes + durationMins > maxMinutes) {
-      return {
-        success: true,
-        overLimit: true,
-        message: `This course would exceed ${requiredHours} hour(s) total for this class (First/Second). Currently ${Math.round(totalMinutes / 60)} hour(s) scheduled; ${requiredHours} hour(s) maximum.`,
-      };
     }
     return { success: true, overLimit: false };
   }
 
-  /** For (session, course, group), if any schedules exist, they must all use the same lecturer. Returns that lecturer_id or null if none. */
+  /** For (session, course, group), if any schedules exist (including joint classes), they must all use the same lecturer. Returns that lecturer_id or null if none. */
   async _getRequiredLecturerForCourseGroup(sessionId, courseId, groupId, excludeScheduleId = null) {
     if (sessionId == null || courseId == null || groupId == null) return null;
-    const { data: rows } = await supabase
-      .from('schedules')
-      .select('schedule_id, lecturer_id')
-      .eq('session_id', sessionId)
-      .eq('course_id', courseId)
-      .eq('group_id', groupId);
-    const list = (rows || []).filter((r) => excludeScheduleId == null || (r.schedule_id !== excludeScheduleId && r.id !== excludeScheduleId));
+    const res = await this.getSchedulesWithDetails({ session_id: sessionId, course_id: courseId, group_id: groupId });
+    const rows = (res.success && Array.isArray(res.data)) ? res.data : [];
+    const list = rows.filter((r) => excludeScheduleId == null || (r.schedule_id !== excludeScheduleId && r.id !== excludeScheduleId));
     const ids = [...new Set(list.map((r) => r.lecturer_id).filter((id) => id != null))];
     if (ids.length === 0) return null;
-    if (ids.length > 1) return ids[0]; // inconsistent data; require matching first
     return ids[0];
   }
 
+  /** Sum student_count across all given groupIds for room-size validation. */
+  async _getTotalClassSize(groupIds) {
+    if (!Array.isArray(groupIds) || groupIds.length === 0) return 0;
+    const { data: grps } = await supabase.from('class_groups').select('group_id, student_count').in('group_id', groupIds);
+    return (grps || []).reduce((sum, g) => sum + (g?.student_count != null ? Number(g.student_count) : 0), 0);
+  }
+
+  /** Sync additional groups in schedule_groups for a schedule. Returns { error } if any group fails (e.g. overlap exclusion constraint). */
+  async _syncScheduleGroupsTable(scheduleId, groupIds) {
+    if (!scheduleId || !Array.isArray(groupIds) || groupIds.length === 0) return { error: null };
+    const { data: existingRows, error: fetchErr } = await supabase
+      .from('schedule_groups')
+      .select('group_id')
+      .eq('schedule_id', scheduleId);
+    if (fetchErr) {
+      // If schedule_groups table doesn't exist yet and only 1 group, ignore gracefully
+      if (groupIds.length <= 1 && String(fetchErr.message || '').toLowerCase().includes('schedule_groups')) {
+        return { error: null };
+      }
+      return { error: fetchErr };
+    }
+    const existingIds = new Set((existingRows || []).map((r) => Number(r.group_id)));
+    const targetIds = new Set(groupIds.map(Number));
+
+    const toInsert = groupIds.filter((gid) => !existingIds.has(Number(gid)));
+    const toDelete = Array.from(existingIds).filter((gid) => !targetIds.has(gid));
+
+    if (toDelete.length > 0) {
+      const { error: delErr } = await supabase
+        .from('schedule_groups')
+        .delete()
+        .eq('schedule_id', scheduleId)
+        .in('group_id', toDelete);
+      if (delErr) return { error: delErr };
+    }
+    if (toInsert.length > 0) {
+      const rows = toInsert.map((gid) => ({ schedule_id: scheduleId, group_id: gid }));
+      const { error: insErr } = await supabase
+        .from('schedule_groups')
+        .upsert(rows, { onConflict: 'schedule_id,group_id' });
+      if (insErr) return { error: insErr };
+    }
+    return { error: null };
+  }
+
   async createSchedule(data) {
-    // Enforces: same lecturer for same course+class; no venue double-book; no class overlap; no lecturer double-book; venue capacity >= class size
+    // Enforces: same lecturer for same course+class; no venue double-book; no class overlap (for any group in joint class);
+    // no lecturer double-book; required hours for each group; venue capacity >= combined class size of all groups.
     const hasSlot = data.slot_id != null;
     const hasDayTime = data.session_id != null && data.day && data.start_time && (data.end_time != null || data.duration_hours != null);
-    const groupId = data.group_id ?? data.class_group_id ?? null;
-    if (groupId != null && data.session_id != null && data.course_id != null) {
-      const requiredLecturer = await this._getRequiredLecturerForCourseGroup(data.session_id, data.course_id, groupId, null);
-      if (requiredLecturer != null && Number(data.lecturer_id) !== Number(requiredLecturer)) {
-        return this.handleResponse(null, { message: 'This course is already scheduled for this class with a different lecturer. All slots for the same course and class must use the same lecturer.' });
+    const groupIds = this._normalizeGroupIds(data.group_ids, data.group_id ?? data.class_group_id ?? null);
+    const primaryGroupId = groupIds[0] ?? null;
+
+    if (groupIds.length > 0 && data.session_id != null && data.course_id != null) {
+      for (const gid of groupIds) {
+        const requiredLecturer = await this._getRequiredLecturerForCourseGroup(data.session_id, data.course_id, gid, null);
+        if (requiredLecturer != null && Number(data.lecturer_id) !== Number(requiredLecturer)) {
+          return this.handleResponse(null, { message: 'This course is already scheduled for one of the selected classes with a different lecturer. All slots for the same course and class must use the same lecturer.' });
+        }
       }
     }
+
     if (hasSlot) {
       const { data: slotRow } = await supabase.from('time_slots').select('day_of_week, start_time, end_time').eq('slot_id', data.slot_id).maybeSingle();
       if (!slotRow) return this.handleResponse(null, { message: 'Invalid slot_id. Time slot not found.' });
@@ -1931,30 +2096,37 @@ class ApiService {
       const slotSemesterId = data.semester_id ?? null;
       const venueCheck = await this.checkVenueConflict(data.session_id, data.venue_id, day, startStr, endStr, null, slotSemesterId);
       if (venueCheck.conflict) return this.handleResponse(null, { message: venueCheck.message });
-      const classCheck = await this.checkClassGroupTimeConflict(data.session_id, groupId, day, startStr, endStr, null, data.course_id);
+      const classCheck = await this.checkClassGroupTimeConflict(data.session_id, groupIds, day, startStr, endStr, null, data.course_id);
       if (classCheck.conflict) return this.handleResponse(null, { message: classCheck.message });
       const lecturerCheck = await this.checkLecturerTimeConflict(data.session_id, data.lecturer_id, day, startStr, endStr, null);
       if (lecturerCheck.conflict) return this.handleResponse(null, { message: lecturerCheck.message });
-      const dayLimitsCheck = await this.checkClassDayLimits(data.session_id, groupId, day, startStr, endStr, null, slotSemesterId);
+      const dayLimitsCheck = await this.checkClassDayLimits(data.session_id, groupIds, day, startStr, endStr, null, slotSemesterId);
       if (dayLimitsCheck.conflict) return this.handleResponse(null, { message: dayLimitsCheck.message });
-      let classSize = 0;
-      if (data.class_group_id) {
-        const { data: grp } = await supabase.from('class_groups').select('student_count').eq('group_id', data.class_group_id).maybeSingle();
-        if (grp?.student_count != null) classSize = grp.student_count;
-      }
+      const classSize = await this._getTotalClassSize(groupIds);
       const { data: venueRow } = await supabase.from('venues').select('capacity').eq('venue_id', data.venue_id).maybeSingle();
       const venueCapacity = venueRow?.capacity != null ? Number(venueRow.capacity) : 0;
       if (classSize > 0 && venueCapacity > 0 && classSize > venueCapacity) {
-        return this.handleResponse(null, { message: `Venue capacity (${venueCapacity}) is less than class size (${classSize}). Choose a larger venue.` });
+        return this.handleResponse(null, { message: `Venue capacity (${venueCapacity}) is less than total class size (${classSize}). Choose a larger venue.` });
       }
       const insertData = { ...data };
-      if (insertData.class_group_id != null && insertData.group_id == null) insertData.group_id = insertData.class_group_id;
+      delete insertData.group_ids;
+      delete insertData.class_group_id;
+      insertData.group_id = primaryGroupId;
+      insertData.class_size = classSize;
       if (insertData.created_by_role != null) { /* pass through */ } else delete insertData.created_by_role;
       const { data: res, error } = await supabase.from('schedules').insert([insertData]).select().single();
       if (error) return this.handleResponse(null, error);
-      await this._logAudit('schedules', res.schedule_id, 'INSERT', { course_id: data.course_id, lecturer_id: data.lecturer_id, venue_id: data.venue_id, group_id: data.class_group_id || data.group_id });
-      return this.handleResponse(res, null);
+      if (groupIds.length > 1) {
+        const { error: sgError } = await this._syncScheduleGroupsTable(res.schedule_id, groupIds);
+        if (sgError) {
+          await supabase.from('schedules').delete().eq('schedule_id', res.schedule_id);
+          return this.handleResponse(null, sgError);
+        }
+      }
+      await this._logAudit('schedules', res.schedule_id, 'INSERT', { course_id: data.course_id, lecturer_id: data.lecturer_id, venue_id: data.venue_id, group_id: primaryGroupId, group_ids: groupIds });
+      return this.handleResponse({ ...res, group_ids: groupIds }, null);
     }
+
     if (hasDayTime) {
       const startStr = String(data.start_time).slice(0, 5);
       const durationHours = data.duration_hours ?? (data.start_time && data.end_time
@@ -1962,25 +2134,21 @@ class ApiService {
         : 1);
       const endStr = data.end_time ? String(data.end_time).slice(0, 5) : this._endTimeFromStartAndDuration(startStr, durationHours);
       const semesterId = data.semester_id ?? null;
-      const hoursCheck = await this.checkCourseHoursForGroup(data.session_id, data.course_id, data.class_group_id, durationHours, null, semesterId);
+      const hoursCheck = await this.checkCourseHoursForGroup(data.session_id, data.course_id, groupIds, durationHours, null, semesterId);
       if (hoursCheck.overLimit) return this.handleResponse(null, { message: hoursCheck.message });
       const venueCheck = await this.checkVenueConflict(data.session_id, data.venue_id, data.day, startStr, endStr, null, semesterId);
       if (venueCheck.conflict) return this.handleResponse(null, { message: venueCheck.message });
-      const classCheck = await this.checkClassGroupTimeConflict(data.session_id, data.class_group_id, data.day, startStr, endStr, null, data.course_id);
+      const classCheck = await this.checkClassGroupTimeConflict(data.session_id, groupIds, data.day, startStr, endStr, null, data.course_id);
       if (classCheck.conflict) return this.handleResponse(null, { message: classCheck.message });
       const lecturerCheck = await this.checkLecturerTimeConflict(data.session_id, data.lecturer_id, data.day, startStr, endStr, null);
       if (lecturerCheck.conflict) return this.handleResponse(null, { message: lecturerCheck.message });
-      const dayLimitsCheck = await this.checkClassDayLimits(data.session_id, data.class_group_id, data.day, startStr, endStr, null, semesterId);
+      const dayLimitsCheck = await this.checkClassDayLimits(data.session_id, groupIds, data.day, startStr, endStr, null, semesterId);
       if (dayLimitsCheck.conflict) return this.handleResponse(null, { message: dayLimitsCheck.message });
-      let classSize = 0;
-      if (data.class_group_id) {
-        const { data: grp } = await supabase.from('class_groups').select('student_count').eq('group_id', data.class_group_id).maybeSingle();
-        if (grp?.student_count != null) classSize = grp.student_count;
-      }
+      const classSize = await this._getTotalClassSize(groupIds);
       const { data: venueRow } = await supabase.from('venues').select('capacity').eq('venue_id', data.venue_id).maybeSingle();
       const venueCapacity = venueRow?.capacity != null ? Number(venueRow.capacity) : 0;
       if (classSize > 0 && venueCapacity > 0 && classSize > venueCapacity) {
-        return this.handleResponse(null, { message: `Venue capacity (${venueCapacity}) is less than class size (${classSize}). Choose a larger venue.` });
+        return this.handleResponse(null, { message: `Venue capacity (${venueCapacity}) is less than total class size (${classSize}). Choose a larger venue.` });
       }
       const slotId = await this._getOrCreateTimeSlot(data.day, startStr, endStr);
       if (!slotId) return this.handleResponse(null, { message: 'Could not get or create time slot. Run the SQL in supabase/run_get_or_create_time_slot.sql in Supabase Dashboard → SQL Editor (see supabase/README_MIGRATIONS.md).' });
@@ -1990,7 +2158,7 @@ class ApiService {
         lecturer_id: data.lecturer_id,
         venue_id: data.venue_id,
         slot_id: slotId,
-        group_id: data.class_group_id || null,
+        group_id: primaryGroupId,
         timetable_id: data.timetable_id || null,
         notes: data.notes || null,
         class_size: classSize,
@@ -2000,10 +2168,19 @@ class ApiService {
       if (data.created_by_role != null) insertPayload.created_by_role = data.created_by_role;
       const { data: res, error } = await supabase.from('schedules').insert([insertPayload]).select().single();
       if (error) return this.handleResponse(null, error);
-      await this._logAudit('schedules', res.schedule_id, 'INSERT', { course_id: data.course_id, lecturer_id: data.lecturer_id, venue_id: data.venue_id, group_id: data.class_group_id || null });
+      if (groupIds.length > 1) {
+        const { error: sgError } = await this._syncScheduleGroupsTable(res.schedule_id, groupIds);
+        if (sgError) {
+          // Refuse the whole booking if any group fails (e.g. overlap exclusion constraint)
+          await supabase.from('schedules').delete().eq('schedule_id', res.schedule_id);
+          return this.handleResponse(null, sgError);
+        }
+      }
+      await this._logAudit('schedules', res.schedule_id, 'INSERT', { course_id: data.course_id, lecturer_id: data.lecturer_id, venue_id: data.venue_id, group_id: primaryGroupId, group_ids: groupIds });
       return this.handleResponse({
         ...res,
         id: res.schedule_id,
+        group_ids: groupIds,
         day: data.day,
         start_time: startStr,
         end_time: endStr,
@@ -2042,6 +2219,8 @@ class ApiService {
   async updateSchedule(id, data) {
     let payload = { ...data };
     delete payload.created_by_role; // do not allow changing who created the schedule
+    const incomingGroupIds = payload.group_ids;
+    delete payload.group_ids;
     if (payload.class_group_id != null) {
       payload.group_id = payload.class_group_id;
       delete payload.class_group_id;
@@ -2049,13 +2228,26 @@ class ApiService {
     const existing = (await this.getScheduleById(id)).data;
     const sessionId = payload.session_id ?? existing?.session_id;
     const courseId = payload.course_id ?? existing?.course_id;
-    const groupId = payload.group_id ?? payload.class_group_id ?? existing?.group_id;
+
+    // Resolve full list of groupIds for this schedule
+    let groupIds = this._normalizeGroupIds(incomingGroupIds, payload.group_id ?? existing?.group_id ?? null);
+    if (incomingGroupIds == null && payload.group_id == null && id != null) {
+      const { data: existingSg } = await supabase.from('schedule_groups').select('group_id').eq('schedule_id', id);
+      if (Array.isArray(existingSg) && existingSg.length > 0) {
+        groupIds = this._normalizeGroupIds([existing?.group_id, ...existingSg.map((r) => r.group_id)]);
+      }
+    }
+    const primaryGroupId = groupIds[0] ?? payload.group_id ?? existing?.group_id ?? null;
+    if (primaryGroupId != null) payload.group_id = primaryGroupId;
+
     const effectiveLecturer = payload.lecturer_id ?? existing?.lecturer_id;
     const effectiveVenue = payload.venue_id ?? existing?.venue_id;
-    if (sessionId != null && courseId != null && groupId != null && effectiveLecturer != null) {
-      const requiredLecturer = await this._getRequiredLecturerForCourseGroup(sessionId, courseId, groupId, id);
-      if (requiredLecturer != null && Number(effectiveLecturer) !== Number(requiredLecturer)) {
-        return this.handleResponse(null, { message: 'This course is already scheduled for this class with a different lecturer. All slots for the same course and class must use the same lecturer.' });
+    if (sessionId != null && courseId != null && groupIds.length > 0 && effectiveLecturer != null) {
+      for (const gid of groupIds) {
+        const requiredLecturer = await this._getRequiredLecturerForCourseGroup(sessionId, courseId, gid, id);
+        if (requiredLecturer != null && Number(effectiveLecturer) !== Number(requiredLecturer)) {
+          return this.handleResponse(null, { message: 'This course is already scheduled for one of the selected classes with a different lecturer. All slots for the same course and class must use the same lecturer.' });
+        }
       }
     }
     const durationHours = payload.duration_hours ?? (payload.start_time && payload.end_time ? this._hoursBetween(payload.start_time, payload.end_time) : null);
@@ -2064,8 +2256,8 @@ class ApiService {
       const { data: semList } = await supabase.from('semesters').select('semester_id').eq('session_id', sessionId).eq('status', 'active').limit(1);
       if (semList && semList[0]) semesterIdForHours = semList[0].semester_id;
     }
-    if (sessionId != null && courseId != null && groupId != null && durationHours != null) {
-      const hoursCheck = await this.checkCourseHoursForGroup(sessionId, courseId, groupId, durationHours, id, semesterIdForHours);
+    if (sessionId != null && courseId != null && groupIds.length > 0 && durationHours != null) {
+      const hoursCheck = await this.checkCourseHoursForGroup(sessionId, courseId, groupIds, durationHours, id, semesterIdForHours);
       if (hoursCheck.overLimit) return this.handleResponse(null, { message: hoursCheck.message });
     }
     let day = payload.day;
@@ -2075,11 +2267,11 @@ class ApiService {
       if (day && startStr && endStr) {
         const venueCheck = await this.checkVenueConflict(sessionId, effectiveVenue, day, startStr, endStr, id, semesterIdForHours);
         if (venueCheck.conflict) return this.handleResponse(null, { message: venueCheck.message });
-        const classCheck = await this.checkClassGroupTimeConflict(sessionId, groupId, day, startStr, endStr, id, courseId);
+        const classCheck = await this.checkClassGroupTimeConflict(sessionId, groupIds, day, startStr, endStr, id, courseId);
         if (classCheck.conflict) return this.handleResponse(null, { message: classCheck.message });
         const lecturerCheck = await this.checkLecturerTimeConflict(sessionId, effectiveLecturer, day, startStr, endStr, id);
         if (lecturerCheck.conflict) return this.handleResponse(null, { message: lecturerCheck.message });
-        const dayLimitsCheck = await this.checkClassDayLimits(sessionId, groupId, day, startStr, endStr, id, semesterIdForHours);
+        const dayLimitsCheck = await this.checkClassDayLimits(sessionId, groupIds, day, startStr, endStr, id, semesterIdForHours);
         if (dayLimitsCheck.conflict) return this.handleResponse(null, { message: dayLimitsCheck.message });
       } else if (existing.slot_id) {
         const { data: slotRow } = await supabase.from('time_slots').select('day_of_week, start_time, end_time').eq('slot_id', existing.slot_id).maybeSingle();
@@ -2089,22 +2281,22 @@ class ApiService {
           endStr = String(slotRow.end_time).slice(0, 5);
           const venueCheck = await this.checkVenueConflict(sessionId, effectiveVenue, day, startStr, endStr, id, semesterIdForHours);
           if (venueCheck.conflict) return this.handleResponse(null, { message: venueCheck.message });
-          const classCheck = await this.checkClassGroupTimeConflict(sessionId, groupId, day, startStr, endStr, id, courseId);
+          const classCheck = await this.checkClassGroupTimeConflict(sessionId, groupIds, day, startStr, endStr, id, courseId);
           if (classCheck.conflict) return this.handleResponse(null, { message: classCheck.message });
           const lecturerCheck = await this.checkLecturerTimeConflict(sessionId, effectiveLecturer, day, startStr, endStr, id);
           if (lecturerCheck.conflict) return this.handleResponse(null, { message: lecturerCheck.message });
-          const dayLimitsCheck = await this.checkClassDayLimits(sessionId, groupId, day, startStr, endStr, id, semesterIdForHours);
+          const dayLimitsCheck = await this.checkClassDayLimits(sessionId, groupIds, day, startStr, endStr, id, semesterIdForHours);
           if (dayLimitsCheck.conflict) return this.handleResponse(null, { message: dayLimitsCheck.message });
         }
       }
-      if (groupId && effectiveVenue) {
-        const { data: grp } = await supabase.from('class_groups').select('student_count').eq('group_id', groupId).maybeSingle();
+      if (groupIds.length > 0 && effectiveVenue) {
+        const classSize = await this._getTotalClassSize(groupIds);
         const { data: venueRow } = await supabase.from('venues').select('capacity').eq('venue_id', effectiveVenue).maybeSingle();
-        const classSize = grp?.student_count != null ? Number(grp.student_count) : 0;
         const venueCapacity = venueRow?.capacity != null ? Number(venueRow.capacity) : 0;
         if (classSize > 0 && venueCapacity > 0 && classSize > venueCapacity) {
-          return this.handleResponse(null, { message: `Venue capacity (${venueCapacity}) is less than class size (${classSize}). Choose a larger venue.` });
+          return this.handleResponse(null, { message: `Venue capacity (${venueCapacity}) is less than total class size (${classSize}). Choose a larger venue.` });
         }
+        payload.class_size = classSize;
       }
     }
     if (payload.slot_id == null && payload.day && payload.start_time && payload.end_time) {
@@ -2117,8 +2309,12 @@ class ApiService {
     delete payload.duration_hours;
     const { data: res, error } = await supabase.from('schedules').update(payload).eq('schedule_id', id).select().single();
     if (error) return this.handleResponse(null, error);
-    await this._logAudit('schedules', id, 'UPDATE', { course_id: res?.course_id ?? existing?.course_id }, existing ? { course_id: existing.course_id } : null);
-    return this.handleResponse(res, null);
+    if (groupIds.length > 0) {
+      const { error: sgError } = await this._syncScheduleGroupsTable(id, groupIds);
+      if (sgError) return this.handleResponse(null, sgError);
+    }
+    await this._logAudit('schedules', id, 'UPDATE', { course_id: res?.course_id ?? existing?.course_id, group_ids: groupIds }, existing ? { course_id: existing.course_id } : null);
+    return this.handleResponse({ ...res, group_ids: groupIds }, null);
   }
 
   async deleteSchedule(id) {

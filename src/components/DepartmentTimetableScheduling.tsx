@@ -28,6 +28,8 @@ interface ScheduleEntry {
     lecturer_id: number;
     lecturer_name: string;
     class_group_id: number;
+    group_ids?: number[];
+    is_joint?: boolean;
     group_name: string;
     venue_id: number;
     venue_name: string;
@@ -83,6 +85,7 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
         course_id: '',
         lecturer_id: '',
         class_group_id: '',
+        class_group_ids: [] as string[],
         venue_id: '',
         level: '' as string,
         day_of_week: 'Monday',
@@ -151,8 +154,8 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
     // When semester changes, clear level, class group, and course so the user picks a class for the current semester. Lecturers and courses lists stay populated.
     useEffect(() => {
         setFormData((prev) => {
-            if (prev.level || prev.class_group_id || prev.course_id) {
-                return { ...prev, level: '', class_group_id: '', course_id: '' };
+            if (prev.level || prev.class_group_id || prev.class_group_ids.length > 0 || prev.course_id) {
+                return { ...prev, level: '', class_group_id: '', class_group_ids: [], course_id: '' };
             }
             return prev;
         });
@@ -212,20 +215,24 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
     const handleSubmit = async (e: any) => {
         e.preventDefault();
 
+        const selectedGroupIdsNum = (formData.class_group_ids.length > 0
+            ? formData.class_group_ids
+            : formData.class_group_id ? [formData.class_group_id] : []
+        ).map((id) => parseInt(id, 10)).filter((n) => Number.isFinite(n));
+        const selectedGroups = groups.filter(g => selectedGroupIdsNum.includes(Number(g.group_id)));
         const course = courses.find(c => c.course_id === parseInt(formData.course_id));
         const lecturer = lecturers.find(l => l.lecturer_id === parseInt(formData.lecturer_id));
-        const group = groups.find(g => g.group_id === parseInt(formData.class_group_id));
         const venue = venues.find(v => v.venue_id === parseInt(formData.venue_id));
 
-        if (!course || !lecturer || !group || !venue) {
-            toast.error('Please select all required fields');
+        if (!course || !lecturer || selectedGroups.length === 0 || !venue) {
+            toast.error('Please select all required fields (including at least one class group)');
             return;
         }
 
         const venueCapacity = Number(venue.capacity ?? venue.size ?? 0);
-        const classSize = Number(group.student_count ?? 0);
+        const classSize = selectedGroups.reduce((sum, g) => sum + Number(g.student_count ?? 0), 0);
         if (classSize > 0 && venueCapacity > 0 && classSize > venueCapacity) {
-            toast.error(`Venue capacity (${venueCapacity}) is less than class size (${classSize}). Choose a larger venue.`);
+            toast.error(`Venue capacity (${venueCapacity}) is less than total class size (${classSize}). Choose a larger venue.`);
             return;
         }
 
@@ -244,14 +251,14 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
             return;
         }
 
-        const groupConflictRes = await api.checkClassGroupTimeConflict(sessionId!, parseInt(formData.class_group_id), formData.day_of_week, start, end, editingId ?? undefined, parseInt(formData.course_id) || undefined);
+        const groupConflictRes = await api.checkClassGroupTimeConflict(sessionId!, selectedGroupIdsNum, formData.day_of_week, start, end, editingId ?? undefined, parseInt(formData.course_id) || undefined);
         if (groupConflictRes?.conflict) {
-            toast.error(groupConflictRes.message || 'This class already has something at this day and time (including non-computing courses). Choose another time.');
+            toast.error(groupConflictRes.message || 'One of the selected classes already has something at this day and time (including non-computing courses). Choose another time.');
             return;
         }
 
         const semesterIdForDayLimits = activeSemester?.semester_id ?? undefined;
-        const dayLimitsRes = await api.checkClassDayLimits(sessionId!, parseInt(formData.class_group_id), formData.day_of_week, start, end, editingId ?? undefined, semesterIdForDayLimits);
+        const dayLimitsRes = await api.checkClassDayLimits(sessionId!, selectedGroupIdsNum, formData.day_of_week, start, end, editingId ?? undefined, semesterIdForDayLimits);
         if (dayLimitsRes?.conflict) {
             toast.error(dayLimitsRes.message || 'Class day limits exceeded (max 6 hours per day, max 3 hours at a stretch). Choose another day or time.');
             return;
@@ -264,19 +271,24 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
         }
 
         const semesterId = activeSemester?.semester_id ?? undefined;
-        const hoursRes = await api.checkCourseHoursForGroup(sessionId!, parseInt(formData.course_id), parseInt(formData.class_group_id), durationHours, editingId ?? undefined, semesterId);
+        const hoursRes = await api.checkCourseHoursForGroup(sessionId!, parseInt(formData.course_id), selectedGroupIdsNum, durationHours, editingId ?? undefined, semesterId);
         if (hoursRes?.overLimit) {
-            toast.error(hoursRes.message || 'This course can only be scheduled twice per week for this class.');
+            toast.error(hoursRes.message || 'This course has reached its maximum required hours for one of the selected classes.');
             return;
         }
 
         // Same course + class must use the same lecturer – block if different lecturer selected
         const existingForCourseGroup = schedules.find(
-            (s: any) => Number(s.course_id) === parseInt(formData.course_id) && Number(s.class_group_id) === parseInt(formData.class_group_id) && (editingId == null || (s.schedule_id !== editingId && s.id !== editingId))
+            (s: any) => {
+                const sGroupIds = Array.isArray(s.group_ids) && s.group_ids.length > 0 ? s.group_ids.map(Number) : [Number(s.class_group_id)];
+                return Number(s.course_id) === parseInt(formData.course_id)
+                    && selectedGroupIdsNum.some((gid) => sGroupIds.includes(gid))
+                    && (editingId == null || (s.schedule_id !== editingId && s.id !== editingId));
+            }
         );
         const requiredLecId = existingForCourseGroup?.lecturer_id ?? null;
         if (requiredLecId != null && parseInt(formData.lecturer_id) !== Number(requiredLecId)) {
-            toast.error('This course is already scheduled for this class with another lecturer. The same lecturer must be used for all slots for this course and class.');
+            toast.error('This course is already scheduled for one of the selected classes with another lecturer. The same lecturer must be used for all slots for this course and class.');
             return;
         }
 
@@ -284,7 +296,8 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
             session_id: sessionId,
             course_id: parseInt(formData.course_id),
             lecturer_id: parseInt(formData.lecturer_id),
-            class_group_id: parseInt(formData.class_group_id),
+            class_group_id: selectedGroupIdsNum[0],
+            group_ids: selectedGroupIdsNum,
             venue_id: parseInt(formData.venue_id),
             day: formData.day_of_week,
             day_of_week: formData.day_of_week,
@@ -328,6 +341,7 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
             course_id: '',
             lecturer_id: '',
             class_group_id: '',
+            class_group_ids: [],
             venue_id: '',
             level: '',
             day_of_week: 'Monday',
@@ -445,8 +459,22 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
         if (!stillAvailable) setFormData((prev) => ({ ...prev, course_id: '' }));
     }, [coursesAvailableForGroup, formData.course_id, formData.class_group_id]);
 
-    const selectedGroupForVenue = formData.class_group_id ? groups.find((g: any) => g.group_id === parseInt(formData.class_group_id, 10)) : null;
-    const classSizeForVenue = Number(selectedGroupForVenue?.student_count ?? 0);
+    const selectedGroupIdsNum = useMemo(
+        () => (formData.class_group_ids.length > 0
+            ? formData.class_group_ids
+            : formData.class_group_id ? [formData.class_group_id] : []
+        ).map((id) => parseInt(id, 10)).filter((n) => Number.isFinite(n)),
+        [formData.class_group_ids, formData.class_group_id]
+    );
+    const selectedGroupsForVenue = useMemo(
+        () => groups.filter((g: any) => selectedGroupIdsNum.includes(Number(g.group_id))),
+        [groups, selectedGroupIdsNum]
+    );
+    const selectedGroupForVenue = selectedGroupsForVenue[0] ?? null;
+    const classSizeForVenue = useMemo(
+        () => selectedGroupsForVenue.reduce((sum: number, g: any) => sum + Number(g.student_count ?? 0), 0),
+        [selectedGroupsForVenue]
+    );
     const endTimeForSlot = endTimeFromStartAndDuration(formData.start_time, formData.duration);
     const toMinutes = (t: string) => {
         const [h, m] = String(t).slice(0, 5).split(':').map(Number);
@@ -515,7 +543,7 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
             setConflictValidation({ success: false, error: 'This course is already scheduled for this class with another lecturer. The same lecturer must be used for all slots. Choose the lecturer already assigned to this course and class.' });
             return;
         }
-        if (!sessionId || !formData.venue_id || !formData.class_group_id || !formData.start_time) {
+        if (!sessionId || !formData.venue_id || selectedGroupIdsNum.length === 0 || !formData.start_time) {
             setConflictValidation(null);
             return;
         }
@@ -531,9 +559,9 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
                 const semesterId = activeSemester?.semester_id ?? undefined;
                 const [venueRes, groupRes, specialRes, dayLimitsRes] = await Promise.all([
                     api.checkVenueConflict(sessionId, parseInt(formData.venue_id), formData.day_of_week, start, end, editingId ?? undefined),
-                    api.checkClassGroupTimeConflict(sessionId, parseInt(formData.class_group_id), formData.day_of_week, start, end, editingId ?? undefined, formData.course_id ? parseInt(formData.course_id) : undefined),
+                    api.checkClassGroupTimeConflict(sessionId, selectedGroupIdsNum, formData.day_of_week, start, end, editingId ?? undefined, formData.course_id ? parseInt(formData.course_id) : undefined),
                     api.checkSpecialEventConflict(sessionId, formData.day_of_week, start, end, formData.level || null),
-                    api.checkClassDayLimits(sessionId, parseInt(formData.class_group_id), formData.day_of_week, start, end, editingId ?? undefined, semesterId),
+                    api.checkClassDayLimits(sessionId, selectedGroupIdsNum, formData.day_of_week, start, end, editingId ?? undefined, semesterId),
                 ]);
                 if (cancelled) return;
                 if (venueRes?.conflict) {
@@ -541,7 +569,7 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
                     return;
                 }
                 if (groupRes?.conflict) {
-                    setConflictValidation({ success: false, error: groupRes.message || 'This class already has something at this time.' });
+                    setConflictValidation({ success: false, error: groupRes.message || 'One of the selected classes already has something at this time.' });
                     return;
                 }
                 if (specialRes?.conflict) {
@@ -554,10 +582,10 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
                 }
                 if (formData.course_id) {
                     const semesterId = activeSemester?.semester_id ?? undefined;
-                    const hoursRes = await api.checkCourseHoursForGroup(sessionId, parseInt(formData.course_id), parseInt(formData.class_group_id), formData.duration, editingId ?? undefined, semesterId);
+                    const hoursRes = await api.checkCourseHoursForGroup(sessionId, parseInt(formData.course_id), selectedGroupIdsNum, formData.duration, editingId ?? undefined, semesterId);
                     if (cancelled) return;
                     if (hoursRes?.overLimit) {
-                        setConflictValidation({ success: false, error: hoursRes.message || 'This course can only be scheduled twice per week for this class.' });
+                        setConflictValidation({ success: false, error: hoursRes.message || 'This course has reached its maximum required hours for one of the selected classes.' });
                         return;
                     }
                 }
@@ -568,17 +596,21 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
         };
         run();
         return () => { cancelled = true; };
-    }, [sessionId, formData.venue_id, formData.class_group_id, formData.lecturer_id, formData.day_of_week, formData.start_time, formData.duration, formData.course_id, formData.level, editingId, requiredLecturerIdForCourseGroup]);
+    }, [sessionId, formData.venue_id, selectedGroupIdsNum, formData.lecturer_id, formData.day_of_week, formData.start_time, formData.duration, formData.course_id, formData.level, editingId, requiredLecturerIdForCourseGroup]);
 
     const handleEdit = (schedule: ScheduleEntry) => {
         const group = groups.find((g: any) => g.group_id === schedule.class_group_id);
         const start = schedule.start_time ? new Date(`2000-01-01 ${schedule.start_time}`) : new Date('2000-01-01 09:00');
         const end = schedule.end_time ? new Date(`2000-01-01 ${schedule.end_time}`) : new Date('2000-01-01 10:00');
         const durationHours = (end.getTime() - start.getTime()) / (1000 * 60 * 60) || 1;
+        const editGroupIds = Array.isArray(schedule.group_ids) && schedule.group_ids.length > 0
+            ? schedule.group_ids.map(String)
+            : [String(schedule.class_group_id)];
         setFormData({
             course_id: String(schedule.course_id),
             lecturer_id: String(schedule.lecturer_id),
-            class_group_id: String(schedule.class_group_id),
+            class_group_id: editGroupIds[0] || String(schedule.class_group_id),
+            class_group_ids: editGroupIds,
             venue_id: String(schedule.venue_id),
             level: group ? String(group.level) : '',
             day_of_week: formatDay(schedule.day_of_week) || 'Monday',
@@ -722,7 +754,7 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
                                     <select
                                         id="level"
                                         value={formData.level}
-                                        onChange={(e) => setFormData({ ...formData, level: e.target.value, class_group_id: '' })}
+                                        onChange={(e) => setFormData({ ...formData, level: e.target.value, class_group_id: '', class_group_ids: [] })}
                                         className="w-full px-3 py-2 border rounded-md"
                                         required
                                     >
@@ -734,22 +766,61 @@ export function DepartmentTimetableScheduling({ departmentName, sessionId, activ
                                     <p className="text-xs text-slate-500 mt-1">Levels and classes are set in Class Management.</p>
                                 </div>
                                 <div>
-                                    <Label htmlFor="group">Class *</Label>
-                                    <select
-                                        id="group"
-                                        value={formData.class_group_id}
-                                        onChange={(e) => setFormData({ ...formData, class_group_id: e.target.value })}
-                                        className="w-full px-3 py-2 border rounded-md"
-                                        required
-                                        disabled={!formData.level}
-                                    >
-                                        <option value="">{formData.level ? 'Select class' : 'Select level first'}</option>
-                                        {groupsByLevel.map((g: any) => (
-                                            <option key={g.group_id} value={g.group_id}>{g.name}</option>
-                                        ))}
-                                    </select>
-                                    {formData.class_group_id && selectedGroupForVenue && (
-                                        <p className="text-xs text-slate-600 mt-1">Class capacity: {selectedGroupForVenue.student_count ?? '—'} students</p>
+                                    <Label htmlFor="group">Class Group(s) * <span className="text-xs font-normal text-slate-500">(select multiple for a joint class)</span></Label>
+                                    {!formData.level ? (
+                                        <div className="w-full px-3 py-2 border rounded-md bg-slate-50 text-sm text-slate-500">
+                                            Select level first
+                                        </div>
+                                    ) : groupsByLevel.length === 0 ? (
+                                        <div className="w-full px-3 py-2 border rounded-md bg-slate-50 text-sm text-slate-500">
+                                            No class groups found for this level
+                                        </div>
+                                    ) : (
+                                        <div className="flex flex-wrap gap-2 p-2 border rounded-md bg-white min-h-[42px]">
+                                            {groupsByLevel.map((g: any) => {
+                                                const gidStr = String(g.group_id);
+                                                const checked = formData.class_group_ids.includes(gidStr);
+                                                return (
+                                                    <label
+                                                        key={g.group_id}
+                                                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-sm cursor-pointer transition-colors ${
+                                                            checked
+                                                                ? 'bg-[#0f2044] text-white border-[#0f2044]'
+                                                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                                                        }`}
+                                                    >
+                                                        <input
+                                                            type="checkbox"
+                                                            className="sr-only"
+                                                            checked={checked}
+                                                            onChange={() => {
+                                                                const nextIds = checked
+                                                                    ? formData.class_group_ids.filter((id) => id !== gidStr)
+                                                                    : [...formData.class_group_ids, gidStr];
+                                                                setFormData({
+                                                                    ...formData,
+                                                                    class_group_ids: nextIds,
+                                                                    class_group_id: nextIds[0] || '',
+                                                                });
+                                                            }}
+                                                        />
+                                                        <span>{g.name}</span>
+                                                        {g.student_count != null && (
+                                                            <span className={`text-xs ${checked ? 'text-slate-200' : 'text-slate-500'}`}>
+                                                                ({g.student_count})
+                                                            </span>
+                                                        )}
+                                                    </label>
+                                                );
+                                            })}
+                                        </div>
+                                    )}
+                                    {selectedGroupsForVenue.length > 0 && (
+                                        <p className="text-xs text-slate-600 mt-1">
+                                            {selectedGroupsForVenue.length > 1
+                                                ? `Joint class (${selectedGroupsForVenue.length} groups): ${classSizeForVenue} students total`
+                                                : `Class capacity: ${classSizeForVenue || '—'} students`}
+                                        </p>
                                     )}
                                 </div>
                             </div>
