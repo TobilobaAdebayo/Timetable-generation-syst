@@ -59,7 +59,7 @@ export class ApiService {
     updateTimetable(id: number, data: any): Promise<ApiResponse<any>>;
     getSchedules(params?: any): Promise<ApiResponse<any>>;
     getSchedulesByTimetable(timetableId: number): Promise<ApiResponse<any>>;
-    checkVenueConflict(sessionId: number, venueId: number, day: string, startTime: string, endTime: string, excludeScheduleId?: number | null): Promise<{ success: boolean; conflict?: boolean; message?: string }>;
+    checkVenueConflict(sessionId: number, venueId: number, day: string, startTime: string, endTime: string, excludeScheduleId?: number | null, semesterId?: number | null, minCapacity?: number): Promise<{ success: boolean; conflict?: boolean; message?: string }>;
     checkLecturerTimeConflict(sessionId: number, lecturerId: number, day: string, startTime: string, endTime: string, excludeScheduleId?: number | null): Promise<{ success: boolean; conflict?: boolean; message?: string }>;
     checkClassGroupTimeConflict(sessionId: number, groupId: number | number[], day: string, startTime: string, endTime: string, excludeScheduleId?: number | null, courseId?: number | null): Promise<{ success: boolean; conflict?: boolean; message?: string }>;
     checkClassDayLimits(sessionId: number, groupId: number | number[], day: string, startTime: string, endTime: string, excludeScheduleId?: number | null, semesterId?: number | null): Promise<{ success: boolean; conflict?: boolean; message?: string }>;

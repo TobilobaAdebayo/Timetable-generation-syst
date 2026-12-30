@@ -40,7 +40,7 @@ function setStoredLandingState(state: { session: string; semester: string; cours
   } catch (_) {}
 }
 
-export function StudentLandingPage({ onOfficerLoginClick }: { onOfficerLoginClick: () => void }) {
+export function StudentLandingPage() {
   const stored = getStoredLandingState();
   const [selectedSession, setSelectedSession] = useState(stored?.session ?? '');
   const [currentSession, setCurrentSession] = useState<string | null>(null);
@@ -305,15 +305,6 @@ export function StudentLandingPage({ onOfficerLoginClick }: { onOfficerLoginClic
                 <p className="text-xs text-slate-300">Timetable System</p>
               </div>
             </div>
-            <Button
-              onClick={() => {
-                console.log('Officer Login button clicked');
-                onOfficerLoginClick();
-              }}
-              className="bg-[#0f2044] hover:bg-white text-white hover:text-[#0f2044] font-semibold transition-all duration-300 ease-in-out border border-white/20"
-            >
-              Officer Login
-            </Button>
           </div>
         </div>
       </header>

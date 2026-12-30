@@ -45,7 +45,7 @@ export class ApiService {
     getSchoolOfficerDashboard(): Promise<ApiResponse<any>>;
     getDepartmentOfficerDashboard(): Promise<ApiResponse<any>>;
     get(path: string): Promise<ApiResponse<any>>;
-    checkVenueConflict(sessionId: number, venueId: number, day: string, startTime: string, endTime: string, excludeScheduleId?: number | null): Promise<{ success: boolean; conflict?: boolean; message?: string }>;
+    checkVenueConflict(sessionId: number, venueId: number, day: string, startTime: string, endTime: string, excludeScheduleId?: number | null, semesterId?: number | null, minCapacity?: number): Promise<{ success: boolean; conflict?: boolean; message?: string }>;
     checkLecturerTimeConflict(sessionId: number, lecturerId: number, day: string, startTime: string, endTime: string, excludeScheduleId?: number | null): Promise<{ success: boolean; conflict?: boolean; message?: string }>;
     checkClassGroupTimeConflict(sessionId: number, groupId: number | number[], day: string, startTime: string, endTime: string, excludeScheduleId?: number | null, courseId?: number | null): Promise<{ success: boolean; conflict?: boolean; message?: string }>;
     checkClassDayLimits(sessionId: number, groupId: number | number[], day: string, startTime: string, endTime: string, excludeScheduleId?: number | null, semesterId?: number | null): Promise<{ success: boolean; conflict?: boolean; message?: string }>;

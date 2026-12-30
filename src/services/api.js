@@ -19,8 +19,11 @@ class ApiService {
     const msg = (error.message || '').toLowerCase();
     const isUnique = code === '23505' || code === 23505 || msg.includes('unique') || msg.includes('duplicate key');
     const isExclusion = code === '23P01' || msg.includes('schedule_groups_no_overlap') || msg.includes('conflicting key value violates exclusion constraint');
+    if (code === '40P01') return 'Another booking was being saved at the same moment. Nothing was saved. Please try again.';
     if (isExclusion) {
-      return 'One or more of the selected class groups already has a class at an overlapping time. The entire booking was refused.';
+      if (msg.includes('schedules_no_venue_overlap')) return 'This venue is already booked at an overlapping time. Nothing was saved. Choose another venue or time.';
+      if (msg.includes('schedules_no_lecturer_overlap')) return 'This lecturer already has a class at an overlapping time. Nothing was saved. Choose another lecturer or time.';
+      return 'One or more of the selected class groups already has a class at an overlapping time. Nothing was saved. Choose another time.';
     }
     if (!isUnique) return null;
     if (msg.includes('departments') && (msg.includes('name') || msg.includes('duplicate'))) return 'A department with this name already exists.';
@@ -1148,11 +1151,14 @@ class ApiService {
       };
       const hoursByKey = new Map();
       for (const row of inThisSemester) {
-        const key = `${row.class_group_id ?? row.group_id}-${row.course_id}`;
         const start = toMinutes(row.start_time);
         const end = toMinutes(row.end_time);
         const mins = end > start ? end - start : 0;
-        hoursByKey.set(key, (hoursByKey.get(key) || 0) + mins);
+        // A joint class counts towards the hours of every group in it
+        for (const gid of row.group_ids) {
+          const key = `${gid}-${row.course_id}`;
+          hoursByKey.set(key, (hoursByKey.get(key) || 0) + mins);
+        }
       }
       const missing = [];
       for (const g of groups) {
@@ -1217,11 +1223,14 @@ class ApiService {
     };
     const hoursByKey = new Map();
     for (const row of inThisSemester) {
-      const key = `${row.class_group_id ?? row.group_id}-${row.course_id}`;
       const start = toMinutes(row.start_time);
       const end = toMinutes(row.end_time);
       const mins = end > start ? end - start : 0;
-      hoursByKey.set(key, (hoursByKey.get(key) || 0) + mins);
+      // A joint class counts towards the hours of every group in it
+      for (const gid of row.group_ids) {
+        const key = `${gid}-${row.course_id}`;
+        hoursByKey.set(key, (hoursByKey.get(key) || 0) + mins);
+      }
     }
     const missing = [];
     for (const g of groups) {
@@ -1519,7 +1528,7 @@ class ApiService {
           courses(course_code, title, category),
           lecturers(name),
           venues(name),
-          class_groups(group_id, name, level, department, student_count)${sgSelect}
+          class_groups!schedules_group_id_fkey(group_id, name, level, department, student_count)${sgSelect}
         `)
         .eq('status', 'scheduled');
       if (forDepartmentView && department) q = q.eq('created_by_role', 'department-officer');
@@ -1654,9 +1663,28 @@ class ApiService {
     return [semesterId];
   }
 
+  /**
+   * IDs of the venues that have a session in the given time, whichever department booked it.
+   * Filtered in the database, so it is also complete for a large timetable. Throws if it cannot be read.
+   */
+  async getBookedVenueIds(sessionId, day, startTime, endTime, excludeScheduleId = null) {
+    let q = supabase
+      .from('schedules')
+      .select('venue_id, time_slots!inner(day_of_week, start_time, end_time)')
+      .eq('session_id', sessionId)
+      .eq('status', 'scheduled')
+      .eq('time_slots.day_of_week', day)
+      .lt('time_slots.start_time', endTime)
+      .gt('time_slots.end_time', startTime);
+    if (excludeScheduleId != null) q = q.neq('schedule_id', excludeScheduleId);
+    const { data, error } = await q;
+    if (error) throw new Error(error.message);
+    return [...new Set((data || []).map((row) => Number(row.venue_id)))];
+  }
+
   /** Check if a venue is already in use for the same session, day, and overlapping time. When semesterId is set, only schedules in that semester or concurrent semesters (Summer+Post-SIWES) block; ended semesters' venues are open. Returns { success, conflict, message }. */
   async checkVenueConflict(sessionId, venueId, day, startTime, endTime, excludeScheduleId = null, semesterId = null) {
-    const res = await this.getSchedulesWithDetails({ session_id: sessionId });
+    const res = await this.getSchedulesWithDetails({ session_id: sessionId, venue_id: venueId });
     if (!res.success || !Array.isArray(res.data)) return { success: true, conflict: false };
     let rows = res.data;
     if (semesterId != null) {
@@ -1706,14 +1734,15 @@ class ApiService {
       const [h, m] = String(t).slice(0, 5).split(':').map(Number);
       return (h || 0) * 60 + (m || 0);
     };
-    const { data: ncCourses } = await supabase.from('courses').select('course_id, assignment').in('category', ['GEDS', 'SAT']).eq('session_id', sessionId);
-    let concurrentIds = null;
-    if (semesterId != null) {
-      concurrentIds = await this._getConcurrentSemesterIds(sessionId, semesterId);
-    }
+    // Independent requests, sent at the same time
+    const [{ data: ncCourses }, concurrentIds, groupSchedules] = await Promise.all([
+      supabase.from('courses').select('course_id, assignment').in('category', ['GEDS', 'SAT']).eq('session_id', sessionId),
+      semesterId != null ? this._getConcurrentSemesterIds(sessionId, semesterId) : null,
+      Promise.all(groupIds.map((groupId) => this.getSchedulesWithDetails({ session_id: sessionId, group_id: groupId }))),
+    ]);
 
-    for (const groupId of groupIds) {
-      const res = await this.getSchedulesWithDetails({ session_id: sessionId, group_id: groupId });
+    for (const [index, groupId] of groupIds.entries()) {
+      const res = groupSchedules[index];
       let rows = (res.success && Array.isArray(res.data)) ? res.data : [];
       if (semesterId != null) {
         if (Array.isArray(concurrentIds) && concurrentIds.length > 0) {
@@ -1803,59 +1832,38 @@ class ApiService {
     };
     const s1 = toMinutes(start);
     const e1 = toMinutes(end);
-    const normDay = (d) => String(d || '').trim().toLowerCase();
-    const targetDay = normDay(day);
     const overlaps = (d2, start2, end2) => {
-      if (normDay(d2) !== targetDay) return false;
+      if (d2 !== day) return false;
       const s2 = toMinutes(String(start2).slice(0, 5));
       const e2 = toMinutes(String(end2).slice(0, 5));
       return s1 < e2 && e1 > s2;
     };
 
-    const { data: ncCourses } = await supabase
-      .from('courses')
-      .select('course_id, course_code, title, assignment')
-      .in('category', ['GEDS', 'SAT'])
-      .eq('session_id', sessionId);
+    // Independent requests, sent at the same time
+    const [{ data: courseRow }, { data: ncCourses }, groupSchedules] = await Promise.all([
+      courseId != null
+        ? supabase.from('courses').select('category').eq('course_id', courseId).maybeSingle()
+        : { data: null },
+      supabase
+        .from('courses')
+        .select('course_id, course_code, title, assignment')
+        .in('category', ['GEDS', 'SAT'])
+        .eq('session_id', sessionId),
+      Promise.all(groupIds.map((groupId) => this.getSchedulesWithDetails({ session_id: sessionId, group_id: groupId }))),
+    ]);
+    const newCourseCategory = courseRow?.category || null;
 
-    // Direct check against schedule_groups (exact same table/rows enforced by schedule_groups_no_overlap)
-    const dayIndexMap = { monday: 0, tuesday: 1, wednesday: 2, thursday: 3, friday: 4, saturday: 5, sunday: 6 };
-    const dayIdx = dayIndexMap[targetDay] ?? 0;
-    const reqStartWeekMin = dayIdx * 1440 + s1;
-    const reqEndWeekMin = dayIdx * 1440 + e1;
-    const { data: sgRows } = await supabase
-      .from('schedule_groups')
-      .select('schedule_id, group_id, week_minutes, is_scheduled')
-      .in('group_id', groupIds)
-      .eq('session_id', sessionId)
-      .eq('is_scheduled', true);
-
-    if (Array.isArray(sgRows) && sgRows.length > 0) {
-      for (const sg of sgRows) {
-        if (excludeScheduleId != null && Number(sg.schedule_id) === Number(excludeScheduleId)) continue;
-        if (!sg.week_minutes) continue;
-        const m = String(sg.week_minutes).match(/\[(\d+),(\d+)\)/);
-        if (!m) continue;
-        const sgStart = Number(m[1]);
-        const sgEnd = Number(m[2]);
-        if (reqStartWeekMin < sgEnd && reqEndWeekMin > sgStart) {
-          const { data: grpRow } = await supabase.from('class_groups').select('name, level, department').eq('group_id', sg.group_id).maybeSingle();
-          const grpLabel = grpRow ? [grpRow.name, [grpRow.level, grpRow.department].filter(Boolean).join(', ')].filter(Boolean).join(' — ') : '';
-          return {
-            success: true,
-            conflict: true,
-            message: `Class${grpLabel ? ` (${grpLabel})` : ''} already has a class at an overlapping time on ${day} (${start}–${end}). Choose another time.`,
-          };
-        }
-      }
-    }
-
-    for (const groupId of groupIds) {
-      const res = await this.getSchedulesWithDetails({ session_id: sessionId, group_id: groupId });
+    for (const [index, groupId] of groupIds.entries()) {
+      const res = groupSchedules[index];
       if (res.success && Array.isArray(res.data)) {
         for (const row of res.data) {
           if (excludeScheduleId != null && (row.schedule_id === excludeScheduleId || row.id === excludeScheduleId)) continue;
           if (overlaps(row.day_of_week || row.day, row.start_time, row.end_time)) {
+            const existingElective = (row.course_category || '').toString() === 'Elective';
+            const newElective = (newCourseCategory || '').toString() === 'Elective';
+            if (existingElective && newElective) {
+              continue;
+            }
             const matchedGrp = Array.isArray(row.groups) ? row.groups.find((g) => Number(g.group_id) === Number(groupId)) : null;
             const grpName = matchedGrp?.name || row.primary_group_name || row.group_name || '';
             const levelDept = [matchedGrp?.level ?? row.group_level, matchedGrp?.department ?? row.group_department].filter(Boolean).join(', ');
@@ -1895,7 +1903,7 @@ class ApiService {
    * Returns { success, conflict, message }.
    */
   async checkLecturerTimeConflict(sessionId, lecturerId, day, startTime, endTime, excludeScheduleId = null) {
-    const res = await this.getSchedulesWithDetails({ session_id: sessionId });
+    const res = await this.getSchedulesWithDetails({ session_id: sessionId, lecturer_id: lecturerId });
     if (!res.success || !Array.isArray(res.data)) return { success: true, conflict: false };
     const start = String(startTime).slice(0, 5);
     const end = String(endTime).slice(0, 5);
@@ -1936,10 +1944,19 @@ class ApiService {
     const groupIds = this._normalizeGroupIds(classGroupIdOrIds);
     if (groupIds.length === 0) return { success: true, overLimit: false };
 
+    // Independent requests, sent at the same time
+    const [{ data: sem }, { data: courseRow }, { data: grpRows }, groupSchedules] = await Promise.all([
+      semesterId != null
+        ? supabase.from('semesters').select('name').eq('semester_id', semesterId).maybeSingle()
+        : { data: null },
+      supabase.from('courses').select('credit_units').eq('course_id', courseId).maybeSingle(),
+      supabase.from('class_groups').select('group_id, name').in('group_id', groupIds),
+      Promise.all(groupIds.map((groupId) => this.getSchedulesWithDetails({ session_id: sessionId, course_id: courseId, group_id: groupId }))),
+    ]);
+
     let isPostSiwes = false;
     let isSummer = false;
     if (semesterId != null) {
-      const { data: sem } = await supabase.from('semesters').select('name').eq('semester_id', semesterId).maybeSingle();
       const name = (sem && sem.name) ? String(sem.name).trim().toLowerCase() : '';
       isPostSiwes = name.includes('post-siwes') || name === 'post siwes';
       isSummer = name === 'summer' || name.includes('summer');
@@ -1954,15 +1971,13 @@ class ApiService {
     const { POST_SIWES_HOURS, SUMMER_HOURS } = ApiService.SEMESTER_HOURS;
     let requiredHours = ApiService.SEMESTER_HOURS.FIRST_SECOND_DEFAULT_HOURS;
     if (!isPostSiwes && !isSummer) {
-      const { data: courseRow } = await supabase.from('courses').select('credit_units').eq('course_id', courseId).maybeSingle();
       requiredHours = courseRow?.credit_units != null ? Number(courseRow.credit_units) : ApiService.SEMESTER_HOURS.FIRST_SECOND_DEFAULT_HOURS;
     }
 
-    const { data: grpRows } = await supabase.from('class_groups').select('group_id, name').in('group_id', groupIds);
     const grpNameMap = new Map((grpRows || []).map((g) => [Number(g.group_id), g.name]));
 
-    for (const classGroupId of groupIds) {
-      const res = await this.getSchedulesWithDetails({ session_id: sessionId, course_id: courseId, group_id: classGroupId });
+    for (const [index, classGroupId] of groupIds.entries()) {
+      const res = groupSchedules[index];
       if (!res.success || !Array.isArray(res.data)) continue;
 
       let rows = res.data;
@@ -2037,6 +2052,34 @@ class ApiService {
     return { success: true, overLimit: false };
   }
 
+  /**
+   * Run every server check for one timetable entry at the same time.
+   * If several rules are broken, the first in the list below is reported.
+   * Returns { rule, message }; rule is '' when the entry breaks no rule.
+   * A check that cannot be completed is not reported here: the database refuses an invalid entry when it is saved.
+   */
+  async checkScheduleEntry({ sessionId, semesterId, courseId, lecturerId, venueId, groupIds, level, day, startTime, endTime, durationHours, excludeScheduleId }) {
+    const time = [day, startTime, endTime];
+    const checks = [
+      ['H6', 'This course has reached its maximum required hours for one of the selected groups.',
+        () => this.checkCourseHoursForGroup(sessionId, courseId, groupIds, durationHours, excludeScheduleId, semesterId)],
+      ['H1', 'This venue is already booked for that day and time.',
+        () => this.checkVenueConflict(sessionId, venueId, ...time, excludeScheduleId)],
+      ['H3', 'This lecturer is already scheduled at that time.',
+        () => this.checkLecturerTimeConflict(sessionId, lecturerId, ...time, excludeScheduleId)],
+      ['H2', 'One of the selected classes already has something at this time.',
+        () => this.checkClassGroupTimeConflict(sessionId, groupIds, ...time, excludeScheduleId, courseId)],
+      ['day limit', 'Class day limits exceeded (max 6 hours per day, max 3 hours at a stretch).',
+        () => this.checkClassDayLimits(sessionId, groupIds, ...time, excludeScheduleId, semesterId)],
+      ['H4', 'This time is blocked by a special event (Break or Chapel Seminar).',
+        () => this.checkSpecialEventConflict(sessionId, ...time, level)],
+    ];
+    const results = await Promise.all(checks.map(([, , run]) => run().catch(() => null)));
+    const broken = results.findIndex((r) => r?.conflict || r?.overLimit);
+    if (broken === -1) return { rule: '', message: '' };
+    return { rule: checks[broken][0], message: results[broken].message || checks[broken][1] };
+  }
+
   /** For (session, course, group), if any schedules exist (including joint classes), they must all use the same lecturer. Returns that lecturer_id or null if none. */
   async _getRequiredLecturerForCourseGroup(sessionId, courseId, groupId, excludeScheduleId = null) {
     if (sessionId == null || courseId == null || groupId == null) return null;
@@ -2053,44 +2096,6 @@ class ApiService {
     if (!Array.isArray(groupIds) || groupIds.length === 0) return 0;
     const { data: grps } = await supabase.from('class_groups').select('group_id, student_count').in('group_id', groupIds);
     return (grps || []).reduce((sum, g) => sum + (g?.student_count != null ? Number(g.student_count) : 0), 0);
-  }
-
-  /** Sync additional groups in schedule_groups for a schedule. Returns { error } if any group fails (e.g. overlap exclusion constraint). */
-  async _syncScheduleGroupsTable(scheduleId, groupIds) {
-    if (!scheduleId || !Array.isArray(groupIds) || groupIds.length === 0) return { error: null };
-    const { data: existingRows, error: fetchErr } = await supabase
-      .from('schedule_groups')
-      .select('group_id')
-      .eq('schedule_id', scheduleId);
-    if (fetchErr) {
-      // If schedule_groups table doesn't exist yet and only 1 group, ignore gracefully
-      if (groupIds.length <= 1 && String(fetchErr.message || '').toLowerCase().includes('schedule_groups')) {
-        return { error: null };
-      }
-      return { error: fetchErr };
-    }
-    const existingIds = new Set((existingRows || []).map((r) => Number(r.group_id)));
-    const targetIds = new Set(groupIds.map(Number));
-
-    const toInsert = groupIds.filter((gid) => !existingIds.has(Number(gid)));
-    const toDelete = Array.from(existingIds).filter((gid) => !targetIds.has(gid));
-
-    if (toDelete.length > 0) {
-      const { error: delErr } = await supabase
-        .from('schedule_groups')
-        .delete()
-        .eq('schedule_id', scheduleId)
-        .in('group_id', toDelete);
-      if (delErr) return { error: delErr };
-    }
-    if (toInsert.length > 0) {
-      const rows = toInsert.map((gid) => ({ schedule_id: scheduleId, group_id: gid }));
-      const { error: insErr } = await supabase
-        .from('schedule_groups')
-        .upsert(rows, { onConflict: 'schedule_id,group_id' });
-      if (insErr) return { error: insErr };
-    }
-    return { error: null };
   }
 
   async createSchedule(data) {
@@ -2132,20 +2137,13 @@ class ApiService {
         return this.handleResponse(null, { message: `Venue capacity (${venueCapacity}) is less than total class size (${classSize}). Choose a larger venue.` });
       }
       const insertData = { ...data };
-      delete insertData.group_ids;
       delete insertData.class_group_id;
       insertData.group_id = primaryGroupId;
+      insertData.group_ids = groupIds; // saved with the schedule in one request, so all groups are booked or none
       insertData.class_size = classSize;
       if (insertData.created_by_role != null) { /* pass through */ } else delete insertData.created_by_role;
       const { data: res, error } = await supabase.from('schedules').insert([insertData]).select().single();
       if (error) return this.handleResponse(null, error);
-      if (groupIds.length > 1) {
-        const { error: sgError } = await this._syncScheduleGroupsTable(res.schedule_id, groupIds);
-        if (sgError) {
-          await supabase.from('schedules').delete().eq('schedule_id', res.schedule_id);
-          return this.handleResponse(null, sgError);
-        }
-      }
       await this._logAudit('schedules', res.schedule_id, 'INSERT', { course_id: data.course_id, lecturer_id: data.lecturer_id, venue_id: data.venue_id, group_id: primaryGroupId, group_ids: groupIds });
       return this.handleResponse({ ...res, group_ids: groupIds }, null);
     }
@@ -2182,6 +2180,7 @@ class ApiService {
         venue_id: data.venue_id,
         slot_id: slotId,
         group_id: primaryGroupId,
+        group_ids: groupIds, // saved with the schedule in one request, so all groups are booked or none
         timetable_id: data.timetable_id || null,
         notes: data.notes || null,
         class_size: classSize,
@@ -2191,14 +2190,6 @@ class ApiService {
       if (data.created_by_role != null) insertPayload.created_by_role = data.created_by_role;
       const { data: res, error } = await supabase.from('schedules').insert([insertPayload]).select().single();
       if (error) return this.handleResponse(null, error);
-      if (groupIds.length > 1) {
-        const { error: sgError } = await this._syncScheduleGroupsTable(res.schedule_id, groupIds);
-        if (sgError) {
-          // Refuse the whole booking if any group fails (e.g. overlap exclusion constraint)
-          await supabase.from('schedules').delete().eq('schedule_id', res.schedule_id);
-          return this.handleResponse(null, sgError);
-        }
-      }
       await this._logAudit('schedules', res.schedule_id, 'INSERT', { course_id: data.course_id, lecturer_id: data.lecturer_id, venue_id: data.venue_id, group_id: primaryGroupId, group_ids: groupIds });
       return this.handleResponse({
         ...res,
@@ -2262,6 +2253,7 @@ class ApiService {
     }
     const primaryGroupId = groupIds[0] ?? payload.group_id ?? existing?.group_id ?? null;
     if (primaryGroupId != null) payload.group_id = primaryGroupId;
+    if (groupIds.length > 0) payload.group_ids = groupIds; // saved in the same request as the other changes
 
     const effectiveLecturer = payload.lecturer_id ?? existing?.lecturer_id;
     const effectiveVenue = payload.venue_id ?? existing?.venue_id;
@@ -2324,18 +2316,16 @@ class ApiService {
     }
     if (payload.slot_id == null && payload.day && payload.start_time && payload.end_time) {
       const slot = await this._getOrCreateTimeSlot(payload.day, payload.start_time, payload.end_time);
-      if (slot) payload.slot_id = slot;
+      if (!slot) return this.handleResponse(null, { message: 'Could not get or create the time slot. The schedule was not changed.' });
+      payload.slot_id = slot;
       delete payload.day;
       delete payload.start_time;
       delete payload.end_time;
     }
     delete payload.duration_hours;
+    delete payload.day_of_week; // stored in time_slots, not in schedules
     const { data: res, error } = await supabase.from('schedules').update(payload).eq('schedule_id', id).select().single();
     if (error) return this.handleResponse(null, error);
-    if (groupIds.length > 0) {
-      const { error: sgError } = await this._syncScheduleGroupsTable(id, groupIds);
-      if (sgError) return this.handleResponse(null, sgError);
-    }
     await this._logAudit('schedules', id, 'UPDATE', { course_id: res?.course_id ?? existing?.course_id, group_ids: groupIds }, existing ? { course_id: existing.course_id } : null);
     return this.handleResponse({ ...res, group_ids: groupIds }, null);
   }

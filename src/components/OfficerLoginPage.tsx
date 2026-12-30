@@ -10,16 +10,30 @@ import { Label } from './ui/label';
 export function OfficerLoginPage({
   onLogin,
   onBackToHome,
+  expectedRole,
 }: {
   onLogin: (email: string, role: string, department: string) => void;
   onBackToHome: () => void;
+  expectedRole?: 'school-officer' | 'department-officer';
 }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
 
-  const handleSubmit = async (e) => {
+  const isDepartmentLogin = expectedRole === 'department-officer';
+  const heading = isDepartmentLogin
+    ? 'Department Timetable Officer Sign In'
+    : expectedRole === 'school-officer'
+      ? 'School Timetable Officer Sign In'
+      : 'Officer Sign In';
+  const subheading = isDepartmentLogin
+    ? 'Access your department timetable portal'
+    : expectedRole === 'school-officer'
+      ? 'Access the school timetable portal'
+      : 'Access the timetable generation portal';
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsLoading(true);
 
@@ -34,6 +48,13 @@ export function OfficerLoginPage({
         }
         const department = officer.department ?? officer.department_name ?? '';
         const role = officer.role ?? response.data.role ?? 'school-officer';
+        if (expectedRole && role !== expectedRole) {
+          await ApiService.logout();
+          const correctPath = role === 'department-officer' ? '/dadmin' : '/admin';
+          const roleLabel = role === 'department-officer' ? 'Department Timetable Officer' : 'School Timetable Officer';
+          toast.error(`This account is a ${roleLabel}. Please sign in at ${correctPath}.`);
+          return;
+        }
         const officerEmail = officer.email ?? response.data.email ?? email;
         const fullName = officer.full_name ?? officer.fullName ?? officer.email ?? email;
         onLogin(officerEmail, role, department);
@@ -41,7 +62,7 @@ export function OfficerLoginPage({
       } else {
         toast.error((response as any)?.error || 'Login failed');
       }
-    } catch (error) {
+    } catch (error: any) {
       toast.error(error.message || 'Login failed');
       console.error('Login error:', error);
     } finally {
@@ -89,8 +110,8 @@ export function OfficerLoginPage({
           </div>
 
           <div className="mb-8">
-            <h2 className="text-3xl font-bold text-[#0f2044] mb-2">Officer Sign In</h2>
-            <p className="text-slate-600">Access the timetable generation portal</p>
+            <h2 className="text-3xl font-bold text-[#0f2044] mb-2">{heading}</h2>
+            <p className="text-slate-600">{subheading}</p>
           </div>
 
           <Card className="shadow-lg border-slate-200">

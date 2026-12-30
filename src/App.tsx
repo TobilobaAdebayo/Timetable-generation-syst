@@ -7,14 +7,35 @@ import { Button } from './components/ui/button';
 import { Toaster } from './components/ui/sonner';
 import { supabase } from './lib/supabase';
 
-export default function App() {
-  // On refresh: restore the same page (sessionStorage). New tab: sessionStorage is empty so we show landing.
-  const [currentView, setCurrentView] = useState<'student' | 'officer-login' | 'officer-dashboard'>(() => {
+type AppView = 'student' | 'admin-login' | 'dadmin-login' | 'officer-dashboard';
+
+function normalizePath(pathname: string): string {
+  const cleaned = pathname.replace(/\/+$/, '');
+  return cleaned === '' ? '/' : cleaned.toLowerCase();
+}
+
+function getInitialView(): AppView {
+  const path = typeof window !== 'undefined' ? normalizePath(window.location.pathname) : '/';
+  const savedEmail = localStorage.getItem('userEmail');
+  const savedRole = localStorage.getItem('userRole');
+
+  if (path === '/admin') {
+    if (savedEmail && savedRole === 'school-officer') return 'officer-dashboard';
+    return 'admin-login';
+  }
+  if (path === '/dadmin') {
+    if (savedEmail && savedRole === 'department-officer') return 'officer-dashboard';
+    return 'dadmin-login';
+  }
+  if (savedEmail && (savedRole === 'school-officer' || savedRole === 'department-officer')) {
     const stored = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('currentView') : null;
-    if (stored === 'officer-dashboard' && localStorage.getItem('userEmail')) return 'officer-dashboard';
-    if (stored === 'officer-login') return 'officer-login';
-    return 'student';
-  });
+    if (stored === 'officer-dashboard') return 'officer-dashboard';
+  }
+  return 'student';
+}
+
+export default function App() {
+  const [currentView, setCurrentView] = useState<AppView>(getInitialView);
   const [userEmail, setUserEmail] = useState<string | null>(() => {
     return localStorage.getItem('userEmail') || null;
   });
@@ -24,6 +45,15 @@ export default function App() {
   const [userDepartment, setUserDepartment] = useState<string | null>(() => {
     return localStorage.getItem('userDepartment') || null;
   });
+
+  // Sync view when browser navigates via back/forward
+  useEffect(() => {
+    const handlePopState = () => {
+      setCurrentView(getInitialView());
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   // Test Supabase connection
   useEffect(() => {
@@ -49,6 +79,11 @@ export default function App() {
     setUserDepartment(department);
     setCurrentView('officer-dashboard');
 
+    const targetPath = role === 'department-officer' ? '/dadmin' : '/admin';
+    if (normalizePath(window.location.pathname) !== targetPath) {
+      window.history.pushState({}, '', targetPath);
+    }
+
     // Show which dashboard is being loaded
     if (role === 'school-officer') {
       console.log('Redirecting to School Officer Dashboard');
@@ -58,24 +93,29 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    const prevRole = userRole;
     localStorage.removeItem('userEmail');
     localStorage.removeItem('userRole');
     localStorage.removeItem('userDepartment');
     sessionStorage.removeItem('currentView');
-    setCurrentView('student');
     setUserEmail(null);
     setUserRole(null);
     setUserDepartment(null);
-  };
-
-  const handleGoToOfficerLogin = () => {
-    console.log('handleGoToOfficerLogin called, changing view to officer-login');
-    sessionStorage.setItem('currentView', 'officer-login');
-    setCurrentView('officer-login');
+    if (prevRole === 'department-officer') {
+      window.history.pushState({}, '', '/dadmin');
+      setCurrentView('dadmin-login');
+    } else if (prevRole === 'school-officer') {
+      window.history.pushState({}, '', '/admin');
+      setCurrentView('admin-login');
+    } else {
+      window.history.pushState({}, '', '/');
+      setCurrentView('student');
+    }
   };
 
   const handleBackToStudent = () => {
     sessionStorage.setItem('currentView', 'student');
+    window.history.pushState({}, '', '/');
     setCurrentView('student');
   };
 
@@ -89,11 +129,20 @@ export default function App() {
       <Toaster position="top-right" />
 
       {currentView === 'student' && (
-        <StudentLandingPage onOfficerLoginClick={handleGoToOfficerLogin} />
+        <StudentLandingPage />
       )}
 
-      {currentView === 'officer-login' && (
+      {currentView === 'admin-login' && (
         <OfficerLoginPage
+          expectedRole="school-officer"
+          onLogin={handleOfficerLogin}
+          onBackToHome={handleBackToStudent}
+        />
+      )}
+
+      {currentView === 'dadmin-login' && (
+        <OfficerLoginPage
+          expectedRole="department-officer"
           onLogin={handleOfficerLogin}
           onBackToHome={handleBackToStudent}
         />

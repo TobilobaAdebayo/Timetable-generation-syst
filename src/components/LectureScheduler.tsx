@@ -57,6 +57,7 @@ interface ClassGroup {
 }
 
 interface ValidationResult {
+    venueProblem?: boolean; // the chosen venue is booked or too small, so free venues are listed
     success: boolean;
     error?: string;
     end_time?: string;
@@ -87,8 +88,15 @@ interface TimetableEntry {
 function formatGroupDisplayName(name: string | null | undefined): string {
     if (name == null || String(name).trim() === '') return '—';
     const s = String(name).trim();
-    const withoutPrefix = s.replace(/^Class\s+/i, '').trim();
-    return withoutPrefix || s;
+    // A joint class arrives as "Class A + Class B"
+    return s.split(' + ').map((part) => part.replace(/^Class\s+/i, '').trim() || part).join(' + ');
+}
+
+/** Every class group in a schedule. A joint class has more than one. */
+function entryGroupIds(entry: TimetableEntry): number[] {
+    return Array.isArray(entry.group_ids) && entry.group_ids.length > 0
+        ? entry.group_ids.map(Number)
+        : [Number(entry.class_group_id)];
 }
 
 function formatDay(day: string | null | undefined): string {
@@ -308,8 +316,24 @@ export default function LectureScheduler({ activeSession: propsSession, activeSe
         }
     };
 
+    // The entry in the form, as api.checkScheduleEntry expects it
+    const entryToCheck = (sessionId: any, groupIds: number[], endTime: string) => ({
+        sessionId,
+        semesterId: activeSemester?.semester_id ?? activeSemester?.id ?? undefined,
+        courseId: Number(course_id),
+        lecturerId: Number(lecturer_id),
+        venueId: Number(venue_id),
+        groupIds,
+        level: classGroups.find((g) => g.id === groupIds[0])?.level ?? null,
+        day,
+        startTime: start_time,
+        endTime,
+        durationHours: duration,
+        excludeScheduleId: editingId ?? undefined,
+    });
+
     // Real-time validation - includes lecturer preferences (unavailable days/times)
-    const validateSchedule = async () => {
+    const validateSchedule = async (isCurrent: () => boolean) => {
         if (!lecturer_id || !course_id || !class_group_id || !venue_id || !start_time) {
             setValidation(null);
             return;
@@ -330,6 +354,25 @@ export default function LectureScheduler({ activeSession: propsSession, activeSe
             end_time: endTimeStr,
         };
 
+        const activeGroupIds = class_group_ids.length > 0 ? class_group_ids : (class_group_id ? [Number(class_group_id)] : []);
+        const selectedGroups = classGroups.filter((g) => activeGroupIds.includes(g.id));
+        const selectedVenueForValidation = venues.find((v) => v.id === venue_id);
+        if (selectedGroups.length > 0 && selectedVenueForValidation) {
+            const capacity = Number((selectedVenueForValidation as any).capacity ?? (selectedVenueForValidation as any).size ?? 0);
+            const totalClassSize = selectedGroups.reduce((sum, g) => sum + Number(g.student_count ?? 0), 0);
+            if (totalClassSize > 0 && capacity > 0 && totalClassSize > capacity) {
+                validation_result.success = false;
+                validation_result.error = (validation_result.error || '') + ` Venue capacity (${capacity}) is less than total class size (${totalClassSize}). Choose a larger venue.`;
+                validation_result.venueProblem = true;
+            }
+        }
+
+        // Send every check to the server at the same time, so the officer waits for the slowest one, not for the sum
+        const sessionId = activeSession?.session_id ?? activeSession?.id;
+        const entryCheck = validation_result.success && sessionId && activeGroupIds.length > 0
+            ? (api as any).checkScheduleEntry(entryToCheck(sessionId, activeGroupIds, endTimeStr))
+            : null;
+
         try {
             const prefRes = await api.getLecturerPreference(Number(lecturer_id));
             if (prefRes.success && prefRes.data) {
@@ -349,78 +392,12 @@ export default function LectureScheduler({ activeSession: propsSession, activeSe
             }
         } catch (_) {}
 
-        const activeGroupIds = class_group_ids.length > 0 ? class_group_ids : (class_group_id ? [Number(class_group_id)] : []);
-        const selectedGroups = classGroups.filter((g) => activeGroupIds.includes(g.id));
-        const selectedGroup = selectedGroups[0];
-        const selectedVenueForValidation = venues.find((v) => v.id === venue_id);
-        if (selectedGroups.length > 0 && selectedVenueForValidation) {
-            const capacity = Number((selectedVenueForValidation as any).capacity ?? (selectedVenueForValidation as any).size ?? 0);
-            const totalClassSize = selectedGroups.reduce((sum, g) => sum + Number(g.student_count ?? 0), 0);
-            if (totalClassSize > 0 && capacity > 0 && totalClassSize > capacity) {
-                validation_result.success = false;
-                validation_result.error = (validation_result.error || '') + ` Venue capacity (${capacity}) is less than total class size (${totalClassSize}). Choose a larger venue.`;
-            }
-        }
-
-        const sessionId = activeSession?.session_id ?? activeSession?.id;
-        if (validation_result.success && sessionId && course_id && activeGroupIds.length > 0) {
-            try {
-                const semesterId = activeSemester?.semester_id ?? activeSemester?.id ?? undefined;
-                const hoursRes = await api.checkCourseHoursForGroup(sessionId, Number(course_id), activeGroupIds, duration, editingId ?? undefined, semesterId);
-                if (hoursRes.overLimit) {
-                    validation_result.success = false;
-                    validation_result.error = (validation_result.error || '') + (validation_result.error ? ' ' : '') + (hoursRes.message || 'This course has reached its maximum required hours for one of the selected groups.');
-                }
-            } catch (_) {}
-        }
-
-        // Run conflict checks so "Schedule available" only shows when there are no conflicts
-        if (validation_result.success && sessionId && venue_id && activeGroupIds.length > 0) {
-            try {
-                const conflictRes = await api.checkVenueConflict(sessionId, Number(venue_id), day, start_time, endTimeStr, editingId ?? undefined);
-                if (conflictRes?.conflict) {
-                    validation_result.success = false;
-                    validation_result.error = (validation_result.error || '') + (conflictRes.message || 'This venue is already booked for that day and time.');
-                }
-            } catch (_) {}
-        }
-        if (validation_result.success && sessionId && lecturer_id) {
-            try {
-                const lecturerConflictRes = await (api as any).checkLecturerTimeConflict(sessionId, Number(lecturer_id), day, start_time, endTimeStr, editingId ?? undefined);
-                if (lecturerConflictRes?.conflict) {
-                    validation_result.success = false;
-                    validation_result.error = (validation_result.error || '') + (lecturerConflictRes.message || 'This lecturer is already scheduled at that time.');
-                }
-            } catch (_) {}
-        }
-        if (validation_result.success && sessionId && activeGroupIds.length > 0) {
-            try {
-                const groupConflictRes = await api.checkClassGroupTimeConflict(sessionId, activeGroupIds, day, start_time, endTimeStr, editingId ?? undefined, Number(course_id) || undefined);
-                if (groupConflictRes?.conflict) {
-                    validation_result.success = false;
-                    validation_result.error = (validation_result.error || '') + (groupConflictRes.message || 'One of the selected classes already has something at this time.');
-                }
-            } catch (_) {}
-        }
-        if (validation_result.success && sessionId && activeGroupIds.length > 0) {
-            try {
-                const semesterId = activeSemester?.semester_id ?? activeSemester?.id ?? undefined;
-                const dayLimitsRes = await api.checkClassDayLimits(sessionId, activeGroupIds, day, start_time, endTimeStr, editingId ?? undefined, semesterId);
-                if (dayLimitsRes?.conflict) {
-                    validation_result.success = false;
-                    validation_result.error = (validation_result.error || '') + (dayLimitsRes.message || 'Class day limits exceeded (max 6 hours per day, max 3 hours at a stretch).');
-                }
-            } catch (_) {}
-        }
-        if (validation_result.success && sessionId) {
-            const classGroupLevel = selectedGroup?.level ?? null;
-            try {
-                const specialConflictRes = await api.checkSpecialEventConflict(sessionId, day, start_time, endTimeStr, classGroupLevel);
-                if (specialConflictRes?.conflict) {
-                    validation_result.success = false;
-                    validation_result.error = (validation_result.error || '') + (specialConflictRes.message || 'This time is blocked by a special event (Break or Chapel Seminar).');
-                }
-            } catch (_) {}
+        const entryRes = await entryCheck;
+        if (!isCurrent()) return; // the officer has changed the entry since this check started
+        if (validation_result.success && entryRes?.rule) {
+            validation_result.success = false;
+            validation_result.error = entryRes.message;
+            validation_result.venueProblem = entryRes.rule === 'H1';
         }
 
         setValidation(validation_result);
@@ -428,11 +405,15 @@ export default function LectureScheduler({ activeSession: propsSession, activeSe
 
     // Validate on input change
     useEffect(() => {
+        let current = true;
         const timer = setTimeout(() => {
-            validateSchedule();
+            validateSchedule(() => current);
         }, 500);
 
-        return () => clearTimeout(timer);
+        return () => {
+            current = false;
+            clearTimeout(timer);
+        };
     }, [lecturer_id, course_id, class_group_id, class_group_ids, venue_id, day, start_time, duration, classGroups, venues, activeSession?.session_id ?? activeSession?.id, editingId]);
 
     // Fetch and show selected lecturer's preferences as text below the dropdown
@@ -493,36 +474,9 @@ export default function LectureScheduler({ activeSession: propsSession, activeSe
         }
 
         const endTimeStr = validation?.end_time || start_time;
-        const conflictRes = await api.checkVenueConflict(sessionId, Number(venue_id), day, start_time, endTimeStr, editingId ?? undefined);
-        if (conflictRes?.conflict) {
-            toast.error(conflictRes.message || 'This venue is already booked for that day and time. Please choose another venue or time.');
-            return;
-        }
-
-        const groupConflictRes = await api.checkClassGroupTimeConflict(sessionId, activeGroupIds, day, start_time, endTimeStr, editingId ?? undefined, Number(course_id) || undefined);
-        if (groupConflictRes?.conflict) {
-            toast.error(groupConflictRes.message || 'One of the selected classes already has something at this time (including non-computing courses). Choose another time.');
-            return;
-        }
-
-        const semesterIdForDayLimits = activeSemester?.semester_id ?? activeSemester?.id ?? undefined;
-        const dayLimitsRes = await api.checkClassDayLimits(sessionId, activeGroupIds, day, start_time, endTimeStr, editingId ?? undefined, semesterIdForDayLimits);
-        if (dayLimitsRes?.conflict) {
-            toast.error(dayLimitsRes.message || 'Class day limits exceeded (max 6 hours per day, max 3 hours at a stretch). Choose another day or time.');
-            return;
-        }
-
-        const classGroupLevel = classGroups.find((g) => g.id === activeGroupIds[0])?.level ?? selectedClass?.level ?? null;
-        const specialConflictRes = await api.checkSpecialEventConflict(sessionId, day, start_time, endTimeStr, classGroupLevel);
-        if (specialConflictRes?.conflict) {
-            toast.error(specialConflictRes.message || 'This time is blocked by a special event (Break or Chapel Seminar). Choose another time.');
-            return;
-        }
-
-        const semesterId = activeSemester?.semester_id ?? activeSemester?.id ?? undefined;
-        const hoursRes = await api.checkCourseHoursForGroup(sessionId, Number(course_id), activeGroupIds, duration, editingId ?? undefined, semesterId);
-        if (hoursRes.overLimit) {
-            toast.error(hoursRes.message || 'This course has reached its maximum required hours for one of the selected classes.');
+        const entryRes = await (api as any).checkScheduleEntry(entryToCheck(sessionId, activeGroupIds, endTimeStr));
+        if (entryRes.rule) {
+            toast.error(entryRes.message + (entryRes.rule === 'H1' ? freeVenueText : ''));
             return;
         }
 
@@ -572,13 +526,13 @@ export default function LectureScheduler({ activeSession: propsSession, activeSe
         const group = classGroups.find((g) => g.id === entry.class_group_id);
         const departmentName = entry.group_department ?? group?.department_name ?? (group as any)?.department ?? '';
 
-        isPopulatingForEdit.current = true;
+        // Only when the department changes does the effect above run and reset this flag. Left set,
+        // it would keep these groups selected but hidden after the next change of department.
+        isPopulatingForEdit.current = departmentName !== department;
         setDepartment(departmentName);
         setLecturerId(entry.lecturer_id);
         setCourseId(entry.course_id);
-        const editGroupIds = Array.isArray(entry.group_ids) && entry.group_ids.length > 0
-            ? entry.group_ids.map(Number)
-            : [Number(entry.class_group_id)];
+        const editGroupIds = entryGroupIds(entry);
         setClassGroupIds(editGroupIds);
         setClassGroupId(editGroupIds[0] ?? entry.class_group_id);
         setVenueId(entry.venue_id);
@@ -676,23 +630,25 @@ export default function LectureScheduler({ activeSession: propsSession, activeSe
         const map = new Map<string, number>();
         for (const e of entriesForCounting) {
             if (editingId != null && e.id === editingId) continue;
-            const key = `${Number(e.course_id)}-${Number(e.class_group_id)}`;
             const hrs = hoursBetween(e.start_time || '', e.end_time || '');
-            map.set(key, (map.get(key) || 0) + hrs);
+            for (const gid of entryGroupIds(e)) {
+                const key = `${Number(e.course_id)}-${gid}`;
+                map.set(key, (map.get(key) || 0) + hrs);
+            }
         }
         return map;
     }, [entriesForCounting, editingId]);
 
     const editingEntryCourseId = editingId ? timetableEntries.find((e) => e.id === editingId)?.course_id : null;
 
-    // Same course + class must use the same lecturer; get lecturer already assigned for (course_id, class_group_id)
+    // Same course + class must use the same lecturer; get lecturer already assigned for the course and any selected group
     const requiredLecturerIdForCourseGroup = useMemo(() => {
-        if (!course_id || !class_group_id) return null;
+        if (!course_id || class_group_ids.length === 0) return null;
         const existing = timetableEntries.find(
-            (e) => Number(e.course_id) === Number(course_id) && Number(e.class_group_id) === Number(class_group_id) && (editingId == null || e.id !== editingId)
+            (e) => Number(e.course_id) === Number(course_id) && entryGroupIds(e).some((gid) => class_group_ids.includes(gid)) && (editingId == null || e.id !== editingId)
         );
         return existing?.lecturer_id ?? null;
-    }, [timetableEntries, course_id, class_group_id, editingId]);
+    }, [timetableEntries, course_id, class_group_ids, editingId]);
 
     const lecturersForDropdown = useMemo(() => {
         if (requiredLecturerIdForCourseGroup == null) return lecturers;
@@ -709,35 +665,34 @@ export default function LectureScheduler({ activeSession: propsSession, activeSe
     const coursesAvailableForDropdown = useMemo(() => {
         return coursesByLevelFiltered.filter((c) => {
             const courseId = Number((c as any).course_id ?? c.id);
-            const groupId = Number(class_group_id);
-            const key = `${courseId}-${groupId}`;
+            // For a joint class, a course is offered only while every selected group still needs it
+            const hours = Math.max(0, ...class_group_ids.map((gid) => scheduledHoursByCourseGroup.get(`${courseId}-${gid}`) || 0));
             if (isPostSiwesSemester) {
-                const hours = scheduledHoursByCourseGroup.get(key) || 0;
                 const atMax = hours >= 6;
                 if (atMax) return editingId != null && Number(editingEntryCourseId) === courseId;
                 return true;
             }
             if (isSummerSemester) {
-                const hours = scheduledHoursByCourseGroup.get(key) || 0;
                 const atMax = hours >= 2;
                 if (atMax) return editingId != null && Number(editingEntryCourseId) === courseId;
                 return true;
             }
             // First/Second: course disappears after total hours >= credit_units (2 or 3)
             const requiredHours = (c as any).credit_units != null ? Number((c as any).credit_units) : 2;
-            const hours = scheduledHoursByCourseGroup.get(key) || 0;
             const atMax = hours >= requiredHours;
             if (atMax) return editingId != null && Number(editingEntryCourseId) === courseId;
             return true;
         });
-    }, [coursesByLevelFiltered, class_group_id, scheduledHoursByCourseGroup, isPostSiwesSemester, isSummerSemester, course_id, editingId, editingEntryCourseId]);
+    }, [coursesByLevelFiltered, class_group_ids, scheduledHoursByCourseGroup, isPostSiwesSemester, isSummerSemester, course_id, editingId, editingEntryCourseId]);
 
     // Clear course selection when it's no longer in the list (e.g. just reached 2 slots for this class)
     useEffect(() => {
         if (!course_id || !class_group_id) return;
+        // While editing, keep the saved course: its list is still loading when the form is filled in
+        if (editingId != null && Number(editingEntryCourseId) === Number(course_id)) return;
         const stillAvailable = coursesAvailableForDropdown.some((c) => Number((c as any).course_id ?? c.id) === Number(course_id));
         if (!stillAvailable) setCourseId('');
-    }, [coursesAvailableForDropdown, course_id, class_group_id]);
+    }, [coursesAvailableForDropdown, course_id, class_group_id, editingId, editingEntryCourseId]);
 
     const selectedCourse = courses.find((c) => c.id === course_id);
     const selectedLecturer = lecturers.find((l) => l.id === lecturer_id);
@@ -755,36 +710,42 @@ export default function LectureScheduler({ activeSession: propsSession, activeSe
         const em = totalMins % 60;
         return `${String(eh).padStart(2, '0')}:${String(em).padStart(2, '0')}`;
     })();
-    const toMinutes = (t: string) => {
-        const [h, m] = String(t).slice(0, 5).split(':').map(Number);
-        return (h || 0) * 60 + (m || 0);
-    };
-    const slotStartMins = toMinutes(start_time);
-    const slotEndMins = toMinutes(endTimeStrForSlot);
+    const bookingSessionId = activeSession?.session_id ?? activeSession?.id;
+    // Venues booked at the chosen time by any department: null while loading, 'error' if they could not be read
+    const [bookedVenueIds, setBookedVenueIds] = useState<Set<number> | null | 'error'>(null);
+    useEffect(() => {
+        setBookedVenueIds(null);
+        if (!bookingSessionId || !day || !start_time) return;
+        let cancelled = false;
+        (api as any).getBookedVenueIds(bookingSessionId, formatDay(day) || day, start_time.slice(0, 5), endTimeStrForSlot, editingId)
+            .then((ids: number[]) => { if (!cancelled) setBookedVenueIds(new Set(ids)); })
+            .catch(() => { if (!cancelled) setBookedVenueIds('error'); });
+        return () => { cancelled = true; };
+    }, [bookingSessionId, day, start_time, endTimeStrForSlot, editingId, timetableEntries]);
     const suggestedVenues = useMemo(() => {
-        const dayNorm = formatDay(day) || day || '';
-        const busyVenueIds = new Set<number>();
-        for (const e of timetableEntries) {
-            if (editingId != null && (e.id === editingId || (e as any).schedule_id === editingId)) continue;
-            const entryDay = formatDay(e.day) || (e.day as string) || '';
-            if (entryDay !== dayNorm) continue;
-            const s2 = toMinutes(e.start_time || '');
-            const e2 = toMinutes(e.end_time || '');
-            if (slotStartMins < e2 && slotEndMins > s2) busyVenueIds.add(e.venue_id);
-        }
+        if (!(bookedVenueIds instanceof Set)) return [];
         const minCapacity = classSize > 0 ? classSize : 0;
         return venues
             .filter((v) => {
                 const cap = Number((v as any).capacity ?? (v as any).size ?? 0);
                 if (minCapacity > 0 && cap < minCapacity) return false;
-                return !busyVenueIds.has(v.id);
+                return !bookedVenueIds.has(Number(v.id));
             })
             .sort((a, b) => {
                 const capA = Number((a as any).capacity ?? (a as any).size ?? 0);
                 const capB = Number((b as any).capacity ?? (b as any).size ?? 0);
                 return capA - capB;
             });
-    }, [day, start_time, duration, timetableEntries, venues, classSize, editingId, slotStartMins, slotEndMins]);
+    }, [bookedVenueIds, venues, classSize]);
+
+    // Added to a clash message about the venue. Uses the list above, so it costs the entry check no extra request.
+    const freeVenueText = (() => {
+        if (!(bookedVenueIds instanceof Set)) return ''; // still loading, or could not be read
+        const others = suggestedVenues.filter((v: any) => Number(v.id) !== Number(venue_id));
+        if (others.length === 0) return ' No free venue is large enough at this time. Try another day or time.';
+        const names = others.slice(0, 5).map((v: any) => `${v.name} (Cap: ${v.size ?? v.capacity ?? 0})`).join(', ');
+        return ` Suggested free venues: ${names}${others.length > 5 ? ` (+${others.length - 5} more)` : ''}.`;
+    })();
 
     const dayOrder = (d: string) => {
         const i = DAYS.indexOf(d || '');
@@ -928,7 +889,7 @@ export default function LectureScheduler({ activeSession: propsSession, activeSe
     const entriesForPublishGroup = useMemo(() => {
         if (!publishGroupId) return [];
         return timetableEntries.filter((e) => {
-            if (Number(e.class_group_id) !== Number(publishGroupId)) return false;
+            if (!entryGroupIds(e).includes(Number(publishGroupId))) return false;
             if (activeSemesterIdForPublish == null) return true;
             return e.semester_id == null || Number(e.semester_id) === Number(activeSemesterIdForPublish);
         });
@@ -1265,7 +1226,11 @@ export default function LectureScheduler({ activeSession: propsSession, activeSe
                             {(day && start_time && (class_group_id || selectedClass)) && (
                                 <div className="mt-2 p-2 bg-slate-50 border border-slate-200 rounded-md">
                                     <p className="text-xs font-medium text-slate-500 mb-1">Suggested venues (available for {formatDay(day)} {start_time}–{endTimeStrForSlot}, capacity ≥ class size):</p>
-                                    {suggestedVenues.length === 0 ? (
+                                    {bookedVenueIds === null ? (
+                                        <p className="text-sm text-slate-600">Looking for free venues…</p>
+                                    ) : bookedVenueIds === 'error' ? (
+                                        <p className="text-sm text-slate-600">The free venues could not be loaded. You can still choose a venue; it is checked for clashes.</p>
+                                    ) : suggestedVenues.length === 0 ? (
                                         <p className="text-sm text-slate-600">No venues free at this time{Number(classSize) > 0 ? ` with capacity ≥ ${classSize}` : ''}. Try another day or time.</p>
                                     ) : (
                                         <ul className="text-sm text-slate-700 list-disc list-inside space-y-0.5">
@@ -1312,7 +1277,7 @@ export default function LectureScheduler({ activeSession: propsSession, activeSe
                                         <AlertCircle className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />
                                         <div className="text-sm">
                                             <p className="text-red-800 font-medium">Conflict detected</p>
-                                            <p className="text-red-700 text-xs mt-1">{validation.error}</p>
+                                            <p className="text-red-700 text-xs mt-1">{validation.error}{validation.venueProblem && freeVenueText}</p>
                                         </div>
                                     </>
                                 )}
@@ -1335,9 +1300,10 @@ export default function LectureScheduler({ activeSession: propsSession, activeSe
                                         {selectedCourse.title}
                                     </p>
                                     <p>
-                                        <span className="font-medium">Group:</span> {formatGroupDisplayName(selectedClass.name)}
+                                        <span className="font-medium">{selectedClasses.length > 1 ? 'Groups (joint class):' : 'Group:'}</span>{' '}
+                                        {(selectedClasses.length > 0 ? selectedClasses : [selectedClass]).map((g) => formatGroupDisplayName(g.name)).join(' + ')}
                                         {selectedClass.student_count != null && (
-                                            <span className="text-slate-600"> ({selectedClass.student_count} students)</span>
+                                            <span className="text-slate-600"> ({classSize} students)</span>
                                         )}
                                     </p>
                                     <p>
